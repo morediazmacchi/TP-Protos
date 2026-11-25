@@ -45,7 +45,7 @@ user(char* s, struct users* user)
 static void
 version(void)
 {
-    fprintf(stderr, "socks5v version 0.0\n"
+    fprintf(stderr, "socks5v version 0.1\n"
             "ITBA Protocolos de Comunicación 2026/2 -- Grupo 7\n"
             "Licencia: MIT (ver archivo LICENSE)\n");
 }
