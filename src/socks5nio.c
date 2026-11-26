@@ -92,6 +92,9 @@ enum socks_v5state {
     /** envía la respuesta del pedido al cliente */
     REQUEST_WRITE,
 
+    /** relay: copia bytes entre cliente y destino en ambos sentidos */
+    COPY,
+
     // estados terminales
     DONE,
     ERROR,
@@ -134,6 +137,18 @@ struct request_st {
  * Se utiliza un contador de referencias (references) para saber cuando debemos
  * liberarlo finalmente, y un pool para reusar alocaciones previas.
  */
+/** usado por COPY: una ficha por cada lado (cliente y destino) */
+struct copy {
+    /** fd de ESTE lado (apunta a client_fd u origin_fd) */
+    int         *fd;
+    /** leo del socket hacia rb; escribo al socket desde wb */
+    buffer      *rb, *wb;
+    /** qué sigo pudiendo hacer de este lado (OP_READ | OP_WRITE) */
+    fd_interest  duplex;
+    /** la ficha del otro lado */
+    struct copy *other;
+};
+
 struct socks5 {
     /** información del cliente */
     struct sockaddr_storage       client_addr;
@@ -157,7 +172,11 @@ struct socks5 {
         struct hello_st           hello;
         struct auth_st            auth;
         struct request_st         request;
+        struct copy               copy;
     } client;
+
+    /** lado del destino para el relay (COPY) */
+    struct copy                   orig_copy;
 
     /** buffers para ser usados read_buffer, write_buffer.*/
     uint8_t raw_buff_a[BUFFER_SIZE], raw_buff_b[BUFFER_SIZE];
@@ -550,8 +569,109 @@ request_write(struct selector_key *key) {
     if(d->reply != REQUEST_REP_SUCCESS) {
         return DONE;                     // hubo error: ya avisamos, cerramos
     }
-    // TODO tanda 3b-2: acá arranca el relay (COPY). Por ahora cerramos.
-    return DONE;
+    // listo: arranca el relay (copia bytes en ambos sentidos)
+    return COPY;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// COPY (relay bidireccional cliente <-> destino)
+////////////////////////////////////////////////////////////////////////////////
+
+/** devuelve la ficha del lado que disparó el evento (cliente o destino) */
+static struct copy *
+copy_ptr(struct selector_key *key) {
+    struct socks5 *s = ATTACHMENT(key);
+    struct copy   *c = &s->client.copy;
+    return (*c->fd == key->fd) ? c : c->other;
+}
+
+/** setea qué le interesa a un lado: leer si hay lugar, escribir si hay datos */
+static fd_interest
+copy_compute_interests(fd_selector s, struct copy *c) {
+    fd_interest ret = OP_NOOP;
+    if((c->duplex & OP_READ)  && buffer_can_write(c->rb)) {
+        ret |= OP_READ;
+    }
+    if((c->duplex & OP_WRITE) && buffer_can_read(c->wb)) {
+        ret |= OP_WRITE;
+    }
+    selector_set_interest(s, *c->fd, ret);
+    return ret;
+}
+
+/** prepara las dos fichas al entrar a COPY */
+static void
+copy_init(const unsigned state, struct selector_key *key) {
+    (void) state;
+    struct socks5 *s = ATTACHMENT(key);
+
+    struct copy *c = &s->client.copy;    // lado cliente
+    c->fd     = &s->client_fd;
+    c->rb     = &s->read_buffer;         // el cliente lee ACÁ   (cliente -> destino)
+    c->wb     = &s->write_buffer;        // el cliente escribe DESDE acá (destino -> cliente)
+    c->duplex = OP_READ | OP_WRITE;
+    c->other  = &s->orig_copy;
+
+    struct copy *o = &s->orig_copy;      // lado destino
+    o->fd     = &s->origin_fd;
+    o->rb     = &s->write_buffer;        // el destino lee ACÁ   (destino -> cliente)
+    o->wb     = &s->read_buffer;         // el destino escribe DESDE acá (cliente -> destino)
+    o->duplex = OP_READ | OP_WRITE;
+    o->other  = &s->client.copy;
+
+    copy_compute_interests(key->s, c);
+    copy_compute_interests(key->s, o);
+}
+
+/** un lado tiene datos para leer: los metemos en su buffer */
+static unsigned
+copy_read(struct selector_key *key) {
+    struct copy *c = copy_ptr(key);
+    size_t size;
+    uint8_t *ptr = buffer_write_ptr(c->rb, &size);
+    const ssize_t n = recv(key->fd, ptr, size, 0);
+    if(n <= 0) {
+        // este lado se cerró para lectura: el otro ya no tiene a quién escribir
+        shutdown(*c->fd, SHUT_RD);
+        c->duplex &= ~OP_READ;
+        if(*c->other->fd != -1) {
+            shutdown(*c->other->fd, SHUT_WR);
+            c->other->duplex &= ~OP_WRITE;
+        }
+    } else {
+        buffer_write_adv(c->rb, n);
+    }
+    copy_compute_interests(key->s, c);
+    copy_compute_interests(key->s, c->other);
+    if(c->duplex == OP_NOOP && c->other->duplex == OP_NOOP) {
+        return DONE;
+    }
+    return COPY;
+}
+
+/** un lado se puede escribir: le mandamos lo que haya en su buffer de salida */
+static unsigned
+copy_write(struct selector_key *key) {
+    struct copy *c = copy_ptr(key);
+    size_t size;
+    uint8_t *ptr = buffer_read_ptr(c->wb, &size);
+    const ssize_t n = send(key->fd, ptr, size, MSG_NOSIGNAL);
+    if(n == -1) {
+        shutdown(*c->fd, SHUT_WR);
+        c->duplex &= ~OP_WRITE;
+        if(*c->other->fd != -1) {
+            shutdown(*c->other->fd, SHUT_RD);
+            c->other->duplex &= ~OP_READ;
+        }
+    } else {
+        buffer_read_adv(c->wb, n);
+    }
+    copy_compute_interests(key->s, c);
+    copy_compute_interests(key->s, c->other);
+    if(c->duplex == OP_NOOP && c->other->duplex == OP_NOOP) {
+        return DONE;
+    }
+    return COPY;
 }
 
 /** definición de handlers para cada estado */
@@ -580,6 +700,11 @@ static const struct state_definition client_statbl[] = {
     }, {
         .state            = REQUEST_WRITE,
         .on_write_ready   = request_write,
+    }, {
+        .state            = COPY,
+        .on_arrival       = copy_init,
+        .on_read_ready    = copy_read,
+        .on_write_ready   = copy_write,
     }, {
         .state            = DONE,
     }, {
