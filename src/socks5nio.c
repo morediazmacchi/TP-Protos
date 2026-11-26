@@ -10,10 +10,13 @@
 #include <unistd.h>  // close
 
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>  // htons, sockaddr_in
 #include <netdb.h>   // freeaddrinfo
 
 #include "hello.h"
 #include "auth.h"
+#include "request.h"
 #include "users.h"
 #include "buffer.h"
 #include "stm.h"
@@ -82,6 +85,13 @@ enum socks_v5state {
      */
     AUTH_WRITE,
 
+    /** lee el pedido: a dónde conectarse */
+    REQUEST_READ,
+    /** espera que termine el connect() no bloqueante al destino */
+    REQUEST_CONNECTING,
+    /** envía la respuesta del pedido al cliente */
+    REQUEST_WRITE,
+
     // estados terminales
     DONE,
     ERROR,
@@ -106,6 +116,14 @@ struct auth_st {
     struct auth_parser    parser;
     /** resultado de la autenticación (AUTH_STATUS_…) */
     uint8_t               status;
+};
+
+/** usado por REQUEST_READ, REQUEST_CONNECTING, REQUEST_WRITE */
+struct request_st {
+    buffer                 *rb, *wb;
+    struct request_parser   parser;
+    /** codigo de respuesta a enviar (REQUEST_REP_*) */
+    uint8_t                 reply;
 };
 
 /*
@@ -138,6 +156,7 @@ struct socks5 {
     union {
         struct hello_st           hello;
         struct auth_st            auth;
+        struct request_st         request;
     } client;
 
     /** buffers para ser usados read_buffer, write_buffer.*/
@@ -331,7 +350,207 @@ auth_write(struct selector_key *key) {
         // RFC 1929: si la autenticación falla, el servidor DEBE cerrar
         return DONE;
     }
-    // TODO paso 3: selector_set_interest_key(key, OP_READ) y pasar a REQUEST_READ
+    // autenticado: ahora el cliente manda el REQUEST (a dónde conectarse)
+    if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_READ)) {
+        return ERROR;
+    }
+    return REQUEST_READ;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Handlers top level (declaración adelantada: el REQUEST los usa al conectar)
+////////////////////////////////////////////////////////////////////////////////
+
+static void socksv5_read   (struct selector_key *key);
+static void socksv5_write  (struct selector_key *key);
+static void socksv5_block  (struct selector_key *key);
+static void socksv5_close  (struct selector_key *key);
+static void socksv5_done   (struct selector_key *key);
+
+static const struct fd_handler socks5_handler = {
+    .handle_read   = socksv5_read,
+    .handle_write  = socksv5_write,
+    .handle_close  = socksv5_close,
+    .handle_block  = socksv5_block,
+};
+
+////////////////////////////////////////////////////////////////////////////////
+// REQUEST (RFC 1928, secciones 4-6)
+////////////////////////////////////////////////////////////////////////////////
+
+static unsigned request_connect(struct selector_key *key);
+
+/** mapea un errno del connect a un código de respuesta SOCKS (REP) */
+static uint8_t
+errno_to_reply(const int e) {
+    switch(e) {
+        case 0:            return REQUEST_REP_SUCCESS;
+        case ECONNREFUSED: return REQUEST_REP_CONN_REFUSED;
+        case EHOSTUNREACH: return REQUEST_REP_HOST_UNREACHABLE;
+        case ENETUNREACH:  return REQUEST_REP_NET_UNREACHABLE;
+        case ETIMEDOUT:    return REQUEST_REP_TTL_EXPIRED;
+        default:           return REQUEST_REP_GENERAL_FAILURE;
+    }
+}
+
+/** inicializa el estado REQUEST_READ */
+static void
+request_read_init(const unsigned state, struct selector_key *key) {
+    (void) state;
+    struct request_st *d = &ATTACHMENT(key)->client.request;
+    d->rb    = &(ATTACHMENT(key)->read_buffer);
+    d->wb    = &(ATTACHMENT(key)->write_buffer);
+    d->reply = REQUEST_REP_SUCCESS;
+    request_parser_init(&d->parser);
+}
+
+/** deja la respuesta <reply> en el buffer del cliente y pasa a REQUEST_WRITE */
+static unsigned
+request_reply(struct selector_key *key, struct request_st *d, const uint8_t reply) {
+    d->reply = reply;
+    if(-1 == request_marshall(d->wb, reply)) {
+        return ERROR;
+    }
+    if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
+        return ERROR;
+    }
+    return REQUEST_WRITE;
+}
+
+/** lee el pedido del cliente (a dónde conectarse) */
+static unsigned
+request_read(struct selector_key *key) {
+    struct request_st *d = &ATTACHMENT(key)->client.request;
+    bool  error = false;
+    size_t count;
+
+    uint8_t *ptr = buffer_write_ptr(d->rb, &count);
+    const ssize_t n = recv(key->fd, ptr, count, 0);
+    if(n <= 0) {
+        return ERROR;
+    }
+    buffer_write_adv(d->rb, n);
+
+    const enum request_state st = request_consume(d->rb, &d->parser, &error);
+    if(!request_is_done(st, &error)) {
+        return REQUEST_READ;              // llegó una parte: seguimos esperando
+    }
+    if(error) {
+        return request_reply(key, d, REQUEST_REP_ATYP_NOT_SUPPORTED);
+    }
+    if(d->parser.cmd != REQUEST_CMD_CONNECT) {
+        return request_reply(key, d, REQUEST_REP_CMD_NOT_SUPPORTED);
+    }
+    if(d->parser.atyp == REQUEST_ATYP_FQDN) {
+        // los nombres los resolvemos en la tanda 3b-2 (DNS en un hilo)
+        return request_reply(key, d, REQUEST_REP_ATYP_NOT_SUPPORTED);
+    }
+    return request_connect(key);
+}
+
+/** arma la dirección destino, crea el socket y arranca el connect no bloqueante */
+static unsigned
+request_connect(struct selector_key *key) {
+    struct socks5     *s = ATTACHMENT(key);
+    struct request_st *d = &s->client.request;
+
+    struct sockaddr_storage dest;
+    memset(&dest, 0, sizeof(dest));
+    socklen_t dest_len = 0;
+
+    if(d->parser.atyp == REQUEST_ATYP_IPV4) {
+        struct sockaddr_in *a = (struct sockaddr_in *) &dest;
+        a->sin_family = AF_INET;
+        memcpy(&a->sin_addr, d->parser.dst_addr, 4);
+        a->sin_port   = htons(d->parser.dst_port);
+        dest_len      = sizeof(struct sockaddr_in);
+    } else { // IPv6
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *) &dest;
+        a->sin6_family = AF_INET6;
+        memcpy(&a->sin6_addr, d->parser.dst_addr, 16);
+        a->sin6_port   = htons(d->parser.dst_port);
+        dest_len       = sizeof(struct sockaddr_in6);
+    }
+
+    const int origin = socket(dest.ss_family, SOCK_STREAM, IPPROTO_TCP);
+    if(origin == -1) {
+        return request_reply(key, d, REQUEST_REP_GENERAL_FAILURE);
+    }
+    if(selector_fd_set_nio(origin) == -1) {
+        close(origin);
+        return request_reply(key, d, REQUEST_REP_GENERAL_FAILURE);
+    }
+
+    const int c = connect(origin, (struct sockaddr *) &dest, dest_len);
+    if(c == 0 || (c == -1 && errno == EINPROGRESS)) {
+        // conexión en progreso: dejamos de leer del cliente y esperamos que el
+        // origin_fd se pueda escribir (ahí sabremos si la conexión se completó)
+        if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_NOOP)) {
+            close(origin);
+            return ERROR;
+        }
+        if(SELECTOR_SUCCESS != selector_register(key->s, origin, &socks5_handler,
+                                                 OP_WRITE, s)) {
+            close(origin);
+            return ERROR;
+        }
+        s->origin_fd   = origin;
+        s->references += 1;              // ahora dos fds apuntan al struct
+        return REQUEST_CONNECTING;
+    }
+    // falló enseguida
+    close(origin);
+    return request_reply(key, d, errno_to_reply(errno));
+}
+
+/** el connect no bloqueante terminó: vemos si salió bien y respondemos */
+static unsigned
+request_connecting(struct selector_key *key) {
+    struct socks5     *s = ATTACHMENT(key);
+    struct request_st *d = &s->client.request;
+
+    int error = 0;
+    socklen_t len = sizeof(error);
+    if(getsockopt(s->origin_fd, SOL_SOCKET, SO_ERROR, &error, &len) == -1) {
+        error = errno;
+    }
+    d->reply = errno_to_reply(error);
+
+    // por ahora no nos interesa más el origin (en 3b-2 va el relay)
+    if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->origin_fd, OP_NOOP)) {
+        return ERROR;
+    }
+    if(-1 == request_marshall(d->wb, d->reply)) {
+        return ERROR;
+    }
+    // la respuesta se la mandamos al CLIENTE
+    if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_WRITE)) {
+        return ERROR;
+    }
+    return REQUEST_WRITE;
+}
+
+/** envía la respuesta del REQUEST al cliente */
+static unsigned
+request_write(struct selector_key *key) {
+    struct socks5     *s = ATTACHMENT(key);
+    struct request_st *d = &s->client.request;
+    size_t count;
+
+    uint8_t *ptr = buffer_read_ptr(d->wb, &count);
+    const ssize_t n = send(s->client_fd, ptr, count, MSG_NOSIGNAL);
+    if(n == -1) {
+        return ERROR;
+    }
+    buffer_read_adv(d->wb, n);
+
+    if(buffer_can_read(d->wb)) {
+        return REQUEST_WRITE;            // escritura parcial
+    }
+    if(d->reply != REQUEST_REP_SUCCESS) {
+        return DONE;                     // hubo error: ya avisamos, cerramos
+    }
+    // TODO tanda 3b-2: acá arranca el relay (COPY). Por ahora cerramos.
     return DONE;
 }
 
@@ -351,6 +570,16 @@ static const struct state_definition client_statbl[] = {
     }, {
         .state            = AUTH_WRITE,
         .on_write_ready   = auth_write,
+    }, {
+        .state            = REQUEST_READ,
+        .on_arrival       = request_read_init,
+        .on_read_ready    = request_read,
+    }, {
+        .state            = REQUEST_CONNECTING,
+        .on_write_ready   = request_connecting,
+    }, {
+        .state            = REQUEST_WRITE,
+        .on_write_ready   = request_write,
     }, {
         .state            = DONE,
     }, {
@@ -453,18 +682,7 @@ socksv5_pool_destroy(void) {
 // son los que emiten los eventos a la maquina de estados.
 ////////////////////////////////////////////////////////////////////////////////
 
-static void socksv5_read   (struct selector_key *key);
-static void socksv5_write  (struct selector_key *key);
-static void socksv5_block  (struct selector_key *key);
-static void socksv5_close  (struct selector_key *key);
-static void socksv5_done   (struct selector_key *key);
-
-static const struct fd_handler socks5_handler = {
-    .handle_read   = socksv5_read,
-    .handle_write  = socksv5_write,
-    .handle_close  = socksv5_close,
-    .handle_block  = socksv5_block,
-};
+/* socksv5_* y socks5_handler se declararon más arriba (los usa el REQUEST) */
 
 /** Intenta aceptar la nueva conexión entrante*/
 void
