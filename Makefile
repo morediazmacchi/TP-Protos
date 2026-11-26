@@ -11,13 +11,13 @@ LIB_SRCS := buffer.c netutils.c parser.c parser_utils.c selector.c stm.c
 LIB_OBJS := $(LIB_SRCS:%.c=$(OBJ_DIR)/%.o)
 
 # Servidor: lo nuestro + la librería de la cátedra
-SERVER_SRCS := main.c args.c socks5nio.c hello.c auth.c users.c
+SERVER_SRCS := main.c args.c socks5nio.c hello.c auth.c users.c request.c
 SERVER_OBJS := $(SERVER_SRCS:%.c=$(OBJ_DIR)/%.o)
 SERVER      := $(BIN_DIR)/socks5d
 
 # Tests unitarios con la librería check
 CHECK_LIBS := $(shell pkg-config --libs check)
-TESTS      := buffer_test netutils_test parser_test parser_utils_test selector_test stm_test hello_test auth_test users_test
+TESTS      := buffer_test netutils_test parser_test parser_utils_test selector_test stm_test hello_test auth_test users_test request_test
 TEST_BINS  := $(TESTS:%=$(BIN_DIR)/%)
 
 .PHONY: all test clean
@@ -56,6 +56,9 @@ $(BIN_DIR)/auth_test: $(SRC_DIR)/auth_test.c $(OBJ_DIR)/auth.o $(OBJ_DIR)/buffer
 	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS) $(LDFLAGS)
 
 $(BIN_DIR)/users_test: $(SRC_DIR)/users_test.c $(OBJ_DIR)/users.o | $(BIN_DIR)
+	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS) $(LDFLAGS)
+
+$(BIN_DIR)/request_test: $(SRC_DIR)/request_test.c $(OBJ_DIR)/request.o $(OBJ_DIR)/buffer.o | $(BIN_DIR)
 	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS) $(LDFLAGS)
 
 test: $(TEST_BINS)
