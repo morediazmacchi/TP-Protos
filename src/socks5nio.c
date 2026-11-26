@@ -13,6 +13,8 @@
 #include <netdb.h>   // freeaddrinfo
 
 #include "hello.h"
+#include "auth.h"
+#include "users.h"
 #include "buffer.h"
 #include "stm.h"
 #include "selector.h"
@@ -46,11 +48,39 @@ enum socks_v5state {
      *
      * Transiciones:
      *   - HELLO_WRITE  mientras queden bytes por enviar
-     *   - DONE         cuando se enviaron todos los bytes
-     *                  (TODO paso 2: AUTH_READ si el método es USERPASS)
+     *   - AUTH_READ    cuando se enviaron todos los bytes y el método es USERPASS
+     *   - DONE         cuando se enviaron todos los bytes y no hay método aceptable
      *   - ERROR        ante cualquier error de IO
      */
     HELLO_WRITE,
+
+    /**
+     * recibe el pedido de autenticación usuario/contraseña (RFC 1929)
+     *
+     * Intereses:
+     *     - OP_READ sobre client_fd
+     *
+     * Transiciones:
+     *   - AUTH_READ   mientras el mensaje no esté completo
+     *   - AUTH_WRITE  cuando está completo (con éxito o no)
+     *   - ERROR       ante cualquier error (IO/parseo)
+     */
+    AUTH_READ,
+
+    /**
+     * envía la respuesta de la autenticación
+     *
+     * Intereses:
+     *     - OP_WRITE sobre client_fd
+     *
+     * Transiciones:
+     *   - AUTH_WRITE  mientras queden bytes por enviar
+     *   - DONE        cuando se enviaron todos los bytes
+     *                 (si falló: el RFC pide cerrar la conexión;
+     *                  si salió bien: TODO paso 3, REQUEST_READ)
+     *   - ERROR       ante cualquier error de IO
+     */
+    AUTH_WRITE,
 
     // estados terminales
     DONE,
@@ -67,6 +97,15 @@ struct hello_st {
     struct hello_parser   parser;
     /** el método de autenticación seleccionado */
     uint8_t               method;
+};
+
+/** usado por AUTH_READ, AUTH_WRITE */
+struct auth_st {
+    /** buffers utilizados para I/O */
+    buffer               *rb, *wb;
+    struct auth_parser    parser;
+    /** resultado de la autenticación (AUTH_STATUS_…) */
+    uint8_t               status;
 };
 
 /*
@@ -91,9 +130,14 @@ struct socks5 {
     /** maquinas de estados */
     struct state_machine          stm;
 
+    /** usuario autenticado ('\0' si todavía no hay). Fuera de la union:
+     *  lo necesitamos después del AUTH (log de accesos). */
+    char                          username[USERS_MAX_LEN + 1];
+
     /** estados para el client_fd */
     union {
         struct hello_st           hello;
+        struct auth_st            auth;
     } client;
 
     /** buffers para ser usados read_buffer, write_buffer.*/
@@ -201,7 +245,93 @@ hello_write(struct selector_key *key) {
         // ya le avisamos que no hay método aceptable: cerramos
         return DONE;
     }
-    // TODO paso 2: selector_set_interest_key(key, OP_READ) y pasar a AUTH_READ
+    // el cliente aceptó USERPASS: ahora nos manda usuario y contraseña
+    if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_READ)) {
+        return ERROR;
+    }
+    return AUTH_READ;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// AUTH (RFC 1929)
+////////////////////////////////////////////////////////////////////////////////
+
+/** inicializa las variables de los estados AUTH_… */
+static void
+auth_read_init(const unsigned state, struct selector_key *key) {
+    (void) state;
+    struct auth_st *d = &ATTACHMENT(key)->client.auth;
+
+    d->rb     = &(ATTACHMENT(key)->read_buffer);
+    d->wb     = &(ATTACHMENT(key)->write_buffer);
+    d->status = AUTH_STATUS_FAILURE;
+    auth_parser_init(&d->parser);
+}
+
+/** lee el pedido de autenticación y verifica usuario y contraseña */
+static unsigned
+auth_read(struct selector_key *key) {
+    struct socks5  *s = ATTACHMENT(key);
+    struct auth_st *d = &s->client.auth;
+    bool  error = false;
+    size_t count;
+
+    uint8_t *ptr = buffer_write_ptr(d->rb, &count);
+    const ssize_t n = recv(key->fd, ptr, count, 0);
+    if(n <= 0) {
+        return ERROR;
+    }
+    buffer_write_adv(d->rb, n);
+
+    const enum auth_state st = auth_consume(d->rb, &d->parser, &error);
+    if(!auth_is_done(st, &error)) {
+        return AUTH_READ;
+    }
+    if(error) {
+        // la versión no es 0x01: no es RFC 1929
+        return ERROR;
+    }
+
+    if(users_check(d->parser.username, d->parser.password)) {
+        d->status = AUTH_STATUS_SUCCESS;
+        // lo guardamos fuera de la union: al cambiar de estado se pisa
+        strcpy(s->username, d->parser.username);
+    } else {
+        d->status = AUTH_STATUS_FAILURE;
+    }
+    // ya no necesitamos la contraseña: la borramos de la memoria
+    auth_parser_close(&d->parser);
+
+    if(-1 == auth_marshall(d->wb, d->status)) {
+        return ERROR;
+    }
+    if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
+        return ERROR;
+    }
+    return AUTH_WRITE;
+}
+
+/** envía la respuesta de la autenticación */
+static unsigned
+auth_write(struct selector_key *key) {
+    struct auth_st *d = &ATTACHMENT(key)->client.auth;
+    size_t count;
+
+    uint8_t *ptr = buffer_read_ptr(d->wb, &count);
+    const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
+    if(n == -1) {
+        return ERROR;
+    }
+    buffer_read_adv(d->wb, n);
+
+    if(buffer_can_read(d->wb)) {
+        return AUTH_WRITE;
+    }
+    if(d->status != AUTH_STATUS_SUCCESS) {
+        // RFC 1929: si la autenticación falla, el servidor DEBE cerrar
+        return DONE;
+    }
+    // TODO paso 3: selector_set_interest_key(key, OP_READ) y pasar a REQUEST_READ
     return DONE;
 }
 
@@ -214,6 +344,13 @@ static const struct state_definition client_statbl[] = {
     }, {
         .state            = HELLO_WRITE,
         .on_write_ready   = hello_write,
+    }, {
+        .state            = AUTH_READ,
+        .on_arrival       = auth_read_init,
+        .on_read_ready    = auth_read,
+    }, {
+        .state            = AUTH_WRITE,
+        .on_write_ready   = auth_write,
     }, {
         .state            = DONE,
     }, {

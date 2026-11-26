@@ -26,6 +26,7 @@
 #include <netdb.h>       // getaddrinfo
 
 #include "args.h"
+#include "users.h"
 #include "selector.h"
 #include "socks5nio.h"
 
@@ -105,6 +106,18 @@ int
 main(const int argc, char **argv) {
     struct socks5args args;
     parse_args(argc, argv, &args);
+
+    // cargamos los usuarios de -u. parse_args deja en NULL los que no se usaron
+    for(int i = 0; i < MAX_USERS && args.users[i].name != NULL; i++) {
+        if(USERS_OK != users_add(args.users[i].name, args.users[i].pass)) {
+            fprintf(stderr, "invalid or repeated user: %s\n", args.users[i].name);
+            return 1;
+        }
+    }
+    if(users_count() == 0) {
+        fprintf(stderr, "warning: no users configured (-u user:pass), "
+                        "nobody will be able to authenticate\n");
+    }
 
     // no tenemos nada que leer de stdin
     close(0);
