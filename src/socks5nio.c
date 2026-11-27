@@ -19,6 +19,7 @@
 #include "auth.h"
 #include "request.h"
 #include "users.h"
+#include "metrics.h"
 #include "buffer.h"
 #include "stm.h"
 #include "selector.h"
@@ -749,6 +750,7 @@ copy_read(struct selector_key *key) {
         c->duplex &= ~OP_READ;
         shutdown(*c->fd, SHUT_RD);
     } else {
+        metrics_add_bytes((size_t) n);
         buffer_write_adv(c->rb, n);
     }
     return copy_after(key, c);
@@ -856,6 +858,10 @@ socks5_new(const int client_fd) {
     buffer_init(&ret->write_buffer, N(ret->raw_buff_b), ret->raw_buff_b);
 
     ret->references = 1;
+
+    metrics_connection_opened();
+    fprintf(stderr, "[metricas] + conexion   concurrentes=%lu historicas=%lu\n",
+            metrics_get_concurrent(), metrics_get_historic());  // TEMP: hasta tener la mitad B
     return ret;
 }
 
@@ -878,6 +884,9 @@ socks5_destroy(struct socks5 *s) {
     if(s == NULL) {
         // nada para hacer
     } else if(s->references == 1) {
+        metrics_connection_closed();
+        fprintf(stderr, "[metricas] - conexion   concurrentes=%lu bytes=%lu\n",
+                metrics_get_concurrent(), metrics_get_bytes());  // TEMP: hasta tener la mitad B
         if(pool_size < max_pool) {
             if(s->origin_resolution != NULL) {
                 freeaddrinfo(s->origin_resolution);

@@ -11,7 +11,7 @@ LIB_SRCS := buffer.c netutils.c parser.c parser_utils.c selector.c stm.c
 LIB_OBJS := $(LIB_SRCS:%.c=$(OBJ_DIR)/%.o)
 
 # Servidor: lo nuestro + la librería de la cátedra
-SERVER_SRCS := main.c args.c socks5nio.c hello.c auth.c users.c request.c
+SERVER_SRCS := main.c args.c socks5nio.c hello.c auth.c users.c request.c metrics.c
 SERVER_OBJS := $(SERVER_SRCS:%.c=$(OBJ_DIR)/%.o)
 SERVER      := $(BIN_DIR)/socks5d
 
