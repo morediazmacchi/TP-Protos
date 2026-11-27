@@ -12,7 +12,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>  // htons, sockaddr_in
-#include <netdb.h>   // freeaddrinfo
+#include <netdb.h>   // freeaddrinfo, getaddrinfo
+#include <pthread.h> // hilo para resolver DNS
 
 #include "hello.h"
 #include "auth.h"
@@ -87,6 +88,8 @@ enum socks_v5state {
 
     /** lee el pedido: a dónde conectarse */
     REQUEST_READ,
+    /** espera a que un hilo resuelva el nombre (FQDN -> IP) */
+    REQUEST_RESOLV,
     /** espera que termine el connect() no bloqueante al destino */
     REQUEST_CONNECTING,
     /** envía la respuesta del pedido al cliente */
@@ -398,6 +401,7 @@ static const struct fd_handler socks5_handler = {
 ////////////////////////////////////////////////////////////////////////////////
 
 static unsigned request_connect(struct selector_key *key);
+static void    *request_resolv_blocking(void *data);
 
 /** mapea un errno del connect a un código de respuesta SOCKS (REP) */
 static uint8_t
@@ -464,37 +468,34 @@ request_read(struct selector_key *key) {
         return request_reply(key, d, REQUEST_REP_CMD_NOT_SUPPORTED);
     }
     if(d->parser.atyp == REQUEST_ATYP_FQDN) {
-        // los nombres los resolvemos en la tanda 3b-2 (DNS en un hilo)
-        return request_reply(key, d, REQUEST_REP_ATYP_NOT_SUPPORTED);
+        // es un nombre: lo resolvemos en un HILO aparte (getaddrinfo bloquea)
+        struct selector_key *k = malloc(sizeof(*k));
+        if(k == NULL) {
+            return request_reply(key, d, REQUEST_REP_GENERAL_FAILURE);
+        }
+        memcpy(k, key, sizeof(*k));
+        pthread_t tid;
+        if(pthread_create(&tid, NULL, request_resolv_blocking, k) != 0) {
+            free(k);
+            return request_reply(key, d, REQUEST_REP_GENERAL_FAILURE);
+        }
+        // mientras el hilo resuelve, dejamos de leer del cliente
+        if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_NOOP)) {
+            return ERROR;
+        }
+        return REQUEST_RESOLV;
     }
     return request_connect(key);
 }
 
-/** arma la dirección destino, crea el socket y arranca el connect no bloqueante */
+/** crea el socket al destino y arranca el connect no bloqueante a <addr> */
 static unsigned
-request_connect(struct selector_key *key) {
+request_connect_to(struct selector_key *key, const struct sockaddr *addr,
+                   socklen_t addr_len) {
     struct socks5     *s = ATTACHMENT(key);
     struct request_st *d = &s->client.request;
 
-    struct sockaddr_storage dest;
-    memset(&dest, 0, sizeof(dest));
-    socklen_t dest_len = 0;
-
-    if(d->parser.atyp == REQUEST_ATYP_IPV4) {
-        struct sockaddr_in *a = (struct sockaddr_in *) &dest;
-        a->sin_family = AF_INET;
-        memcpy(&a->sin_addr, d->parser.dst_addr, 4);
-        a->sin_port   = htons(d->parser.dst_port);
-        dest_len      = sizeof(struct sockaddr_in);
-    } else { // IPv6
-        struct sockaddr_in6 *a = (struct sockaddr_in6 *) &dest;
-        a->sin6_family = AF_INET6;
-        memcpy(&a->sin6_addr, d->parser.dst_addr, 16);
-        a->sin6_port   = htons(d->parser.dst_port);
-        dest_len       = sizeof(struct sockaddr_in6);
-    }
-
-    const int origin = socket(dest.ss_family, SOCK_STREAM, IPPROTO_TCP);
+    const int origin = socket(addr->sa_family, SOCK_STREAM, IPPROTO_TCP);
     if(origin == -1) {
         return request_reply(key, d, REQUEST_REP_GENERAL_FAILURE);
     }
@@ -503,7 +504,7 @@ request_connect(struct selector_key *key) {
         return request_reply(key, d, REQUEST_REP_GENERAL_FAILURE);
     }
 
-    const int c = connect(origin, (struct sockaddr *) &dest, dest_len);
+    const int c = connect(origin, addr, addr_len);
     if(c == 0 || (c == -1 && errno == EINPROGRESS)) {
         // conexión en progreso: dejamos de leer del cliente y esperamos que el
         // origin_fd se pueda escribir (ahí sabremos si la conexión se completó)
@@ -523,6 +524,78 @@ request_connect(struct selector_key *key) {
     // falló enseguida
     close(origin);
     return request_reply(key, d, errno_to_reply(errno));
+}
+
+/** destino por IP directa: arma la dirección y conecta */
+static unsigned
+request_connect(struct selector_key *key) {
+    struct request_st *d = &ATTACHMENT(key)->client.request;
+
+    struct sockaddr_storage dest;
+    memset(&dest, 0, sizeof(dest));
+    socklen_t dest_len;
+
+    if(d->parser.atyp == REQUEST_ATYP_IPV4) {
+        struct sockaddr_in *a = (struct sockaddr_in *) &dest;
+        a->sin_family = AF_INET;
+        memcpy(&a->sin_addr, d->parser.dst_addr, 4);
+        a->sin_port   = htons(d->parser.dst_port);
+        dest_len      = sizeof(struct sockaddr_in);
+    } else { // IPv6
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *) &dest;
+        a->sin6_family = AF_INET6;
+        memcpy(&a->sin6_addr, d->parser.dst_addr, 16);
+        a->sin6_port   = htons(d->parser.dst_port);
+        dest_len       = sizeof(struct sockaddr_in6);
+    }
+    return request_connect_to(key, (struct sockaddr *) &dest, dest_len);
+}
+
+/** corre en un HILO aparte: resuelve el nombre (getaddrinfo bloquea) */
+static void *
+request_resolv_blocking(void *data) {
+    struct selector_key *key = (struct selector_key *) data;
+    struct socks5       *s   = ATTACHMENT(key);
+
+    pthread_detach(pthread_self());
+    s->origin_resolution = NULL;
+
+    struct addrinfo hints = {
+        .ai_family   = AF_UNSPEC,       // IPv4 o IPv6, lo que haya
+        .ai_socktype = SOCK_STREAM,     // TCP
+        .ai_flags    = 0,
+        .ai_protocol = 0,
+    };
+
+    char port[6];                        // "65535" + '\0'
+    snprintf(port, sizeof(port), "%u", s->client.request.parser.dst_port);
+
+    getaddrinfo(s->client.request.parser.dst_addr, port, &hints,
+                &s->origin_resolution);
+
+    // le avisamos al selector que ya terminamos (dispara on_block_ready)
+    selector_notify_block(key->s, key->fd);
+    free(data);
+    return NULL;
+}
+
+/** el hilo terminó: si resolvió, conectamos a la primera dirección */
+static unsigned
+request_resolv_done(struct selector_key *key) {
+    struct socks5     *s = ATTACHMENT(key);
+    struct request_st *d = &s->client.request;
+
+    if(s->origin_resolution == NULL) {
+        return request_reply(key, d, REQUEST_REP_HOST_UNREACHABLE);
+    }
+
+    struct sockaddr_storage dest;
+    socklen_t dest_len = s->origin_resolution->ai_addrlen;
+    memcpy(&dest, s->origin_resolution->ai_addr, dest_len);
+    freeaddrinfo(s->origin_resolution);
+    s->origin_resolution = NULL;
+
+    return request_connect_to(key, (struct sockaddr *) &dest, dest_len);
 }
 
 /** el connect no bloqueante terminó: vemos si salió bien y respondemos */
@@ -721,6 +794,9 @@ static const struct state_definition client_statbl[] = {
         .state            = REQUEST_READ,
         .on_arrival       = request_read_init,
         .on_read_ready    = request_read,
+    }, {
+        .state            = REQUEST_RESOLV,
+        .on_block_ready   = request_resolv_done,
     }, {
         .state            = REQUEST_CONNECTING,
         .on_write_ready   = request_connecting,
