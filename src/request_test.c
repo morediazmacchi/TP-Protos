@@ -130,13 +130,13 @@ END_TEST
 START_TEST (test_request_marshall) {
     uint8_t out[16];
     buffer b; buffer_init(&b, N(out), out);
-    ck_assert_int_eq(10, request_marshall(&b, REQUEST_REP_SUCCESS));
+    ck_assert_int_eq(10, request_marshall(&b, REQUEST_REP_SUCCESS, NULL, 0));
     ck_assert_uint_eq(0x05, buffer_read(&b));   // VER
     ck_assert_uint_eq(0x00, buffer_read(&b));   // REP = success
 
     uint8_t chico[9];
     buffer c; buffer_init(&c, N(chico), chico);
-    ck_assert_int_eq(-1, request_marshall(&c, REQUEST_REP_SUCCESS));   // no entran 10
+    ck_assert_int_eq(-1, request_marshall(&c, REQUEST_REP_SUCCESS, NULL, 0));   // no entran 10
 }
 END_TEST
 

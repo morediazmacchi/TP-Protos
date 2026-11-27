@@ -2,6 +2,7 @@
  * request.c -- parser del pedido SOCKSv5 (RFC 1928)
  */
 #include <string.h>
+#include <netinet/in.h>   // sockaddr_in, sockaddr_in6
 
 #include "request.h"
 
@@ -130,23 +131,48 @@ request_consume(buffer *b, struct request_parser *p, bool *errored) {
 }
 
 int
-request_marshall(buffer *b, const uint8_t rep) {
+request_marshall(buffer *b, const uint8_t rep,
+                 const struct sockaddr_storage *bnd, socklen_t bnd_len) {
+    (void) bnd_len;
     size_t n;
     uint8_t *buff = buffer_write_ptr(b, &n);
-    // VER REP RSV ATYP(IPv4) BND.ADDR(4) BND.PORT(2) = 10 bytes
-    if(n < 10) {
+
+    uint8_t        atyp;
+    const uint8_t *addr;
+    size_t         addr_len;
+    uint16_t       port;        // en orden de red (big-endian), como pide el RFC
+
+    if(bnd != NULL && bnd->ss_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *) bnd;
+        atyp     = REQUEST_ATYP_IPV4;
+        addr     = (const uint8_t *) &a->sin_addr;
+        addr_len = 4;
+        port     = a->sin_port;
+    } else if(bnd != NULL && bnd->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *) bnd;
+        atyp     = REQUEST_ATYP_IPV6;
+        addr     = (const uint8_t *) &a->sin6_addr;
+        addr_len = 16;
+        port     = a->sin6_port;
+    } else {
+        // sin direccion conocida (respuesta de error): 0.0.0.0:0
+        static const uint8_t zero[4] = {0, 0, 0, 0};
+        atyp     = REQUEST_ATYP_IPV4;
+        addr     = zero;
+        addr_len = 4;
+        port     = 0;
+    }
+
+    const size_t total = 4 + addr_len + 2;   // VER REP RSV ATYP + BND.ADDR + BND.PORT
+    if(n < total) {
         return -1;
     }
     buff[0] = REQUEST_VERSION_VAL;  // VER = 5
     buff[1] = rep;                  // REP
     buff[2] = 0x00;                 // RSV
-    buff[3] = REQUEST_ATYP_IPV4;    // ATYP = IPv4
-    buff[4] = 0x00;                 // BND.ADDR = 0.0.0.0
-    buff[5] = 0x00;
-    buff[6] = 0x00;
-    buff[7] = 0x00;
-    buff[8] = 0x00;                 // BND.PORT = 0
-    buff[9] = 0x00;
-    buffer_write_adv(b, 10);
-    return 10;
+    buff[3] = atyp;                 // ATYP real (IPv4 o IPv6)
+    memcpy(buff + 4, addr, addr_len);          // BND.ADDR
+    memcpy(buff + 4 + addr_len, &port, 2);     // BND.PORT (ya en orden de red)
+    buffer_write_adv(b, total);
+    return (int) total;
 }

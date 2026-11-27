@@ -129,14 +129,6 @@ struct request_st {
     uint8_t                 reply;
 };
 
-/*
- * Si bien cada estado tiene su propio struct que le da un alcance
- * acotado, disponemos de la siguiente estructura para hacer una única
- * alocación cuando recibimos la conexión.
- *
- * Se utiliza un contador de referencias (references) para saber cuando debemos
- * liberarlo finalmente, y un pool para reusar alocaciones previas.
- */
 /** usado por COPY: una ficha por cada lado (cliente y destino) */
 struct copy {
     /** fd de ESTE lado (apunta a client_fd u origin_fd) */
@@ -149,6 +141,14 @@ struct copy {
     struct copy *other;
 };
 
+/*
+ * Si bien cada estado tiene su propio struct que le da un alcance
+ * acotado, disponemos de la siguiente estructura para hacer una única
+ * alocación cuando recibimos la conexión.
+ *
+ * Se utiliza un contador de referencias (references) para saber cuando debemos
+ * liberarlo finalmente, y un pool para reusar alocaciones previas.
+ */
 struct socks5 {
     /** información del cliente */
     struct sockaddr_storage       client_addr;
@@ -427,7 +427,7 @@ request_read_init(const unsigned state, struct selector_key *key) {
 static unsigned
 request_reply(struct selector_key *key, struct request_st *d, const uint8_t reply) {
     d->reply = reply;
-    if(-1 == request_marshall(d->wb, reply)) {
+    if(-1 == request_marshall(d->wb, reply, NULL, 0)) {
         return ERROR;
     }
     if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
@@ -455,6 +455,9 @@ request_read(struct selector_key *key) {
         return REQUEST_READ;              // llegó una parte: seguimos esperando
     }
     if(error) {
+        if(st == REQUEST_ERROR_UNSUPPORTED_VERSION) {
+            return ERROR;   // no es SOCKS5: cerramos sin responder (como HELLO/AUTH)
+        }
         return request_reply(key, d, REQUEST_REP_ATYP_NOT_SUPPORTED);
     }
     if(d->parser.cmd != REQUEST_CMD_CONNECT) {
@@ -535,11 +538,20 @@ request_connecting(struct selector_key *key) {
     }
     d->reply = errno_to_reply(error);
 
-    // por ahora no nos interesa más el origin (en 3b-2 va el relay)
+    // dirección local que usamos para conectar al destino (BND.ADDR del RFC)
+    struct sockaddr_storage bnd;
+    socklen_t bnd_len = sizeof(bnd);
+    const struct sockaddr_storage *bnd_ptr = NULL;
+    if(d->reply == REQUEST_REP_SUCCESS &&
+       getsockname(s->origin_fd, (struct sockaddr *) &bnd, &bnd_len) == 0) {
+        bnd_ptr = &bnd;
+    }
+
+    // mientras armamos/enviamos la respuesta, el origin no nos interesa
     if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->origin_fd, OP_NOOP)) {
         return ERROR;
     }
-    if(-1 == request_marshall(d->wb, d->reply)) {
+    if(-1 == request_marshall(d->wb, d->reply, bnd_ptr, bnd_len)) {
         return ERROR;
     }
     // la respuesta se la mandamos al CLIENTE
@@ -623,23 +635,22 @@ copy_init(const unsigned state, struct selector_key *key) {
     copy_compute_interests(key->s, o);
 }
 
-/** un lado tiene datos para leer: los metemos en su buffer */
+/**
+ * cierra la escritura de un lado SOLO si ya no va a recibir más datos:
+ * su buffer de salida está vacío Y quien lo llena ya dejó de leer.
+ * Así no perdemos los últimos bytes (bug que marcó la review).
+ */
 static unsigned
-copy_read(struct selector_key *key) {
-    struct copy *c = copy_ptr(key);
-    size_t size;
-    uint8_t *ptr = buffer_write_ptr(c->rb, &size);
-    const ssize_t n = recv(key->fd, ptr, size, 0);
-    if(n <= 0) {
-        // este lado se cerró para lectura: el otro ya no tiene a quién escribir
-        shutdown(*c->fd, SHUT_RD);
-        c->duplex &= ~OP_READ;
-        if(*c->other->fd != -1) {
-            shutdown(*c->other->fd, SHUT_WR);
-            c->other->duplex &= ~OP_WRITE;
+copy_after(struct selector_key *key, struct copy *c) {
+    struct copy *sides[2] = { c, c->other };
+    for(int i = 0; i < 2; i++) {
+        struct copy *x = sides[i];
+        if((x->duplex & OP_WRITE)
+           && !buffer_can_read(x->wb)            // no me queda nada por mandar
+           && !(x->other->duplex & OP_READ)) {   // y quien me llena ya no lee
+            shutdown(*x->fd, SHUT_WR);
+            x->duplex &= ~OP_WRITE;
         }
-    } else {
-        buffer_write_adv(c->rb, n);
     }
     copy_compute_interests(key->s, c);
     copy_compute_interests(key->s, c->other);
@@ -647,6 +658,27 @@ copy_read(struct selector_key *key) {
         return DONE;
     }
     return COPY;
+}
+
+/** un lado tiene datos para leer: los metemos en su buffer */
+static unsigned
+copy_read(struct selector_key *key) {
+    struct copy *c = copy_ptr(key);
+    size_t size;
+    uint8_t *ptr = buffer_write_ptr(c->rb, &size);
+    const ssize_t n = recv(key->fd, ptr, size, 0);
+    if(n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return COPY;                       // todavía no había nada; reintentamos luego
+    }
+    if(n <= 0) {
+        // este lado no manda más: cerramos SOLO su lectura.
+        // el otro lado terminará de drenar su buffer antes de cerrarse.
+        c->duplex &= ~OP_READ;
+        shutdown(*c->fd, SHUT_RD);
+    } else {
+        buffer_write_adv(c->rb, n);
+    }
+    return copy_after(key, c);
 }
 
 /** un lado se puede escribir: le mandamos lo que haya en su buffer de salida */
@@ -657,21 +689,16 @@ copy_write(struct selector_key *key) {
     uint8_t *ptr = buffer_read_ptr(c->wb, &size);
     const ssize_t n = send(key->fd, ptr, size, MSG_NOSIGNAL);
     if(n == -1) {
-        shutdown(*c->fd, SHUT_WR);
-        c->duplex &= ~OP_WRITE;
-        if(*c->other->fd != -1) {
-            shutdown(*c->other->fd, SHUT_RD);
-            c->other->duplex &= ~OP_READ;
+        if(errno == EAGAIN || errno == EWOULDBLOCK) {
+            return COPY;                   // el socket no estaba listo; reintentamos
         }
+        // error real: este lado queda inservible para escribir
+        c->duplex &= ~OP_WRITE;
+        shutdown(*c->fd, SHUT_WR);
     } else {
         buffer_read_adv(c->wb, n);
     }
-    copy_compute_interests(key->s, c);
-    copy_compute_interests(key->s, c->other);
-    if(c->duplex == OP_NOOP && c->other->duplex == OP_NOOP) {
-        return DONE;
-    }
-    return COPY;
+    return copy_after(key, c);
 }
 
 /** definición de handlers para cada estado */

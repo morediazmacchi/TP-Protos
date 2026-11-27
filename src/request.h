@@ -15,6 +15,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include <sys/socket.h>   // struct sockaddr_storage, socklen_t
+
 #include "buffer.h"
 
 #define REQUEST_VERSION_VAL   0x05
@@ -87,6 +89,7 @@ bool request_is_done(const enum request_state state, bool *errored);
  * Por simplicidad respondemos siempre con ATYP=IPv4 y BND = 0.0.0.0:0.
  * Devuelve los bytes escritos o -1 si no entran.
  */
-int request_marshall(buffer *b, const uint8_t rep);
+int request_marshall(buffer *b, const uint8_t rep,
+                     const struct sockaddr_storage *bnd, socklen_t bnd_len);
 
 #endif
