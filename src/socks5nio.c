@@ -14,6 +14,7 @@
 #include <arpa/inet.h>  // htons, sockaddr_in
 #include <netdb.h>   // freeaddrinfo, getaddrinfo
 #include <pthread.h> // hilo para resolver DNS
+#include <time.h>    // timestamp del log de accesos
 
 #include "hello.h"
 #include "auth.h"
@@ -163,6 +164,12 @@ struct socks5 {
     struct addrinfo              *origin_resolution;
     /** información del origin server */
     int                           origin_fd;
+
+    /** requisito 4: cursor para ir probando las IPs resueltas de un FQDN */
+    struct addrinfo              *conn_try;
+    /** addrinfo "a mano" para el caso de IP directa (una sola dirección) */
+    struct addrinfo               ip_ai;
+    struct sockaddr_storage       ip_ss;
 
     /** maquinas de estados */
     struct state_machine          stm;
@@ -402,6 +409,7 @@ static const struct fd_handler socks5_handler = {
 ////////////////////////////////////////////////////////////////////////////////
 
 static unsigned request_connect(struct selector_key *key);
+static unsigned request_try_connect(struct selector_key *key);
 static void    *request_resolv_blocking(void *data);
 
 /** mapea un errno del connect a un código de respuesta SOCKS (REP) */
@@ -489,67 +497,86 @@ request_read(struct selector_key *key) {
     return request_connect(key);
 }
 
-/** crea el socket al destino y arranca el connect no bloqueante a <addr> */
+/**
+ * intenta el connect no bloqueante a la dirección actual (s->conn_try).
+ * Si una no se puede ni arrancar, prueba la siguiente de la lista.
+ * Requisito 4: si el FQDN resolvió a varias IPs, las vamos probando.
+ */
 static unsigned
-request_connect_to(struct selector_key *key, const struct sockaddr *addr,
-                   socklen_t addr_len) {
+request_try_connect(struct selector_key *key) {
     struct socks5     *s = ATTACHMENT(key);
     struct request_st *d = &s->client.request;
 
-    const int origin = socket(addr->sa_family, SOCK_STREAM, IPPROTO_TCP);
-    if(origin == -1) {
-        return request_reply(key, d, REQUEST_REP_GENERAL_FAILURE);
-    }
-    if(selector_fd_set_nio(origin) == -1) {
-        close(origin);
-        return request_reply(key, d, REQUEST_REP_GENERAL_FAILURE);
-    }
+    while(s->conn_try != NULL) {
+        struct addrinfo *ai = s->conn_try;
+        s->conn_try = ai->ai_next;          // la próxima vez, la siguiente dirección
 
-    const int c = connect(origin, addr, addr_len);
-    if(c == 0 || (c == -1 && errno == EINPROGRESS)) {
-        // conexión en progreso: dejamos de leer del cliente y esperamos que el
-        // origin_fd se pueda escribir (ahí sabremos si la conexión se completó)
-        if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_NOOP)) {
-            close(origin);
-            return ERROR;
+        const int origin = socket(ai->ai_family, SOCK_STREAM, IPPROTO_TCP);
+        if(origin == -1) {
+            continue;
         }
-        if(SELECTOR_SUCCESS != selector_register(key->s, origin, &socks5_handler,
-                                                 OP_WRITE, s)) {
+        if(selector_fd_set_nio(origin) == -1) {
             close(origin);
-            return ERROR;
+            continue;
         }
-        s->origin_fd   = origin;
-        s->references += 1;              // ahora dos fds apuntan al struct
-        return REQUEST_CONNECTING;
+        const int c = connect(origin, ai->ai_addr, ai->ai_addrlen);
+        if(c == 0 || (c == -1 && errno == EINPROGRESS)) {
+            // arrancó: dejamos de leer al cliente y esperamos el OP_WRITE del origin
+            if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_NOOP)) {
+                close(origin);
+                return ERROR;
+            }
+            if(SELECTOR_SUCCESS != selector_register(key->s, origin, &socks5_handler,
+                                                     OP_WRITE, s)) {
+                close(origin);
+                return ERROR;
+            }
+            s->origin_fd   = origin;
+            s->references += 1;             // ahora dos fds apuntan al struct
+            return REQUEST_CONNECTING;
+        }
+        // falló al toque: probamos la siguiente dirección
+        close(origin);
     }
-    // falló enseguida
-    close(origin);
-    return request_reply(key, d, errno_to_reply(errno));
+    // se agotaron todas las direcciones posibles
+    if(s->origin_resolution != NULL) {
+        freeaddrinfo(s->origin_resolution);
+        s->origin_resolution = NULL;
+    }
+    return request_reply(key, d, REQUEST_REP_HOST_UNREACHABLE);
 }
 
-/** destino por IP directa: arma la dirección y conecta */
+/** destino por IP directa: arma un addrinfo de una sola dirección y conecta */
 static unsigned
 request_connect(struct selector_key *key) {
-    struct request_st *d = &ATTACHMENT(key)->client.request;
+    struct socks5     *s = ATTACHMENT(key);
+    struct request_st *d = &s->client.request;
 
-    struct sockaddr_storage dest;
-    memset(&dest, 0, sizeof(dest));
-    socklen_t dest_len;
-
+    memset(&s->ip_ss, 0, sizeof(s->ip_ss));
+    socklen_t len;
     if(d->parser.atyp == REQUEST_ATYP_IPV4) {
-        struct sockaddr_in *a = (struct sockaddr_in *) &dest;
+        struct sockaddr_in *a = (struct sockaddr_in *) &s->ip_ss;
         a->sin_family = AF_INET;
         memcpy(&a->sin_addr, d->parser.dst_addr, 4);
         a->sin_port   = htons(d->parser.dst_port);
-        dest_len      = sizeof(struct sockaddr_in);
+        len           = sizeof(struct sockaddr_in);
     } else { // IPv6
-        struct sockaddr_in6 *a = (struct sockaddr_in6 *) &dest;
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *) &s->ip_ss;
         a->sin6_family = AF_INET6;
         memcpy(&a->sin6_addr, d->parser.dst_addr, 16);
         a->sin6_port   = htons(d->parser.dst_port);
-        dest_len       = sizeof(struct sockaddr_in6);
+        len            = sizeof(struct sockaddr_in6);
     }
-    return request_connect_to(key, (struct sockaddr *) &dest, dest_len);
+    // una sola dirección: la envolvemos en un addrinfo y usamos el mismo camino
+    memset(&s->ip_ai, 0, sizeof(s->ip_ai));
+    s->ip_ai.ai_family   = s->ip_ss.ss_family;
+    s->ip_ai.ai_socktype = SOCK_STREAM;
+    s->ip_ai.ai_addr     = (struct sockaddr *) &s->ip_ss;
+    s->ip_ai.ai_addrlen  = len;
+    s->ip_ai.ai_next     = NULL;
+
+    s->conn_try = &s->ip_ai;
+    return request_try_connect(key);
 }
 
 /** corre en un HILO aparte: resuelve el nombre (getaddrinfo bloquea) */
@@ -580,7 +607,7 @@ request_resolv_blocking(void *data) {
     return NULL;
 }
 
-/** el hilo terminó: si resolvió, conectamos a la primera dirección */
+/** el hilo terminó: si resolvió, probamos conectar (la primera; si falla, las otras) */
 static unsigned
 request_resolv_done(struct selector_key *key) {
     struct socks5     *s = ATTACHMENT(key);
@@ -589,17 +616,11 @@ request_resolv_done(struct selector_key *key) {
     if(s->origin_resolution == NULL) {
         return request_reply(key, d, REQUEST_REP_HOST_UNREACHABLE);
     }
-
-    struct sockaddr_storage dest;
-    socklen_t dest_len = s->origin_resolution->ai_addrlen;
-    memcpy(&dest, s->origin_resolution->ai_addr, dest_len);
-    freeaddrinfo(s->origin_resolution);
-    s->origin_resolution = NULL;
-
-    return request_connect_to(key, (struct sockaddr *) &dest, dest_len);
+    s->conn_try = s->origin_resolution;   // empezamos por la primera dirección
+    return request_try_connect(key);
 }
 
-/** el connect no bloqueante terminó: vemos si salió bien y respondemos */
+/** el connect no bloqueante terminó: si falló y quedan IPs, probamos otra */
 static unsigned
 request_connecting(struct selector_key *key) {
     struct socks5     *s = ATTACHMENT(key);
@@ -610,15 +631,45 @@ request_connecting(struct selector_key *key) {
     if(getsockopt(s->origin_fd, SOL_SOCKET, SO_ERROR, &error, &len) == -1) {
         error = errno;
     }
-    d->reply = errno_to_reply(error);
 
-    // dirección local que usamos para conectar al destino (BND.ADDR del RFC)
+    if(error != 0) {
+        // esta dirección no anduvo: tiramos este socket...
+        selector_unregister_fd(key->s, s->origin_fd);  // llama al close -> baja una referencia
+        close(s->origin_fd);
+        s->origin_fd = -1;
+        // ...y si quedan más direcciones, probamos la siguiente (requisito 4)
+        if(s->conn_try != NULL) {
+            return request_try_connect(key);
+        }
+        // no quedan más: le avisamos el error al cliente
+        if(s->origin_resolution != NULL) {
+            freeaddrinfo(s->origin_resolution);
+            s->origin_resolution = NULL;
+        }
+        d->reply = errno_to_reply(error);
+        if(-1 == request_marshall(d->wb, d->reply, NULL, 0)) {
+            return ERROR;
+        }
+        if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_WRITE)) {
+            return ERROR;
+        }
+        return REQUEST_WRITE;
+    }
+
+    // ÉXITO: ya conectamos
+    d->reply = REQUEST_REP_SUCCESS;
+
+    // dirección local que usamos para conectar (BND.ADDR del RFC)
     struct sockaddr_storage bnd;
     socklen_t bnd_len = sizeof(bnd);
     const struct sockaddr_storage *bnd_ptr = NULL;
-    if(d->reply == REQUEST_REP_SUCCESS &&
-       getsockname(s->origin_fd, (struct sockaddr *) &bnd, &bnd_len) == 0) {
+    if(getsockname(s->origin_fd, (struct sockaddr *) &bnd, &bnd_len) == 0) {
         bnd_ptr = &bnd;
+    }
+    // ya conectamos: no necesitamos más la lista resuelta
+    if(s->origin_resolution != NULL) {
+        freeaddrinfo(s->origin_resolution);
+        s->origin_resolution = NULL;
     }
 
     // mientras armamos/enviamos la respuesta, el origin no nos interesa
@@ -628,11 +679,54 @@ request_connecting(struct selector_key *key) {
     if(-1 == request_marshall(d->wb, d->reply, bnd_ptr, bnd_len)) {
         return ERROR;
     }
-    // la respuesta se la mandamos al CLIENTE
     if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_WRITE)) {
         return ERROR;
     }
     return REQUEST_WRITE;
+}
+
+/**
+ * registra UNA línea en el log de accesos (requisito 8 del enunciado):
+ * quién (usuario), a dónde (destino:puerto), cuándo (fecha) y cómo salió (status).
+ * Formato (decisión de diseño): fecha  usuario  A  ip_cli  puerto_cli  destino  puerto  status
+ */
+static void
+access_log_register(struct socks5 *s) {
+    char when[32];
+    const time_t now = time(NULL);
+    struct tm tmv;
+    gmtime_r(&now, &tmv);
+    strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+
+    // IP y puerto del cliente
+    char     cli_ip[INET6_ADDRSTRLEN] = "?";
+    uint16_t cli_port = 0;
+    if(s->client_addr.ss_family == AF_INET) {
+        struct sockaddr_in *a = (struct sockaddr_in *) &s->client_addr;
+        inet_ntop(AF_INET, &a->sin_addr, cli_ip, sizeof(cli_ip));
+        cli_port = ntohs(a->sin_port);
+    } else if(s->client_addr.ss_family == AF_INET6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *) &s->client_addr;
+        inet_ntop(AF_INET6, &a->sin6_addr, cli_ip, sizeof(cli_ip));
+        cli_port = ntohs(a->sin6_port);
+    }
+
+    // destino: si fue un nombre lo logueamos tal cual; si fue IP, la pasamos a texto
+    const struct request_parser *rp = &s->client.request.parser;
+    char dst[256] = "?";
+    if(rp->atyp == REQUEST_ATYP_FQDN) {
+        snprintf(dst, sizeof(dst), "%s", rp->dst_addr);
+    } else if(rp->atyp == REQUEST_ATYP_IPV4) {
+        inet_ntop(AF_INET, rp->dst_addr, dst, sizeof(dst));
+    } else if(rp->atyp == REQUEST_ATYP_IPV6) {
+        inet_ntop(AF_INET6, rp->dst_addr, dst, sizeof(dst));
+    }
+
+    const char *user = (s->username[0] != '\0') ? s->username : "-";
+
+    fprintf(stdout, "%s\t%s\tA\t%s\t%u\t%s\t%u\t0x%02X\n",
+            when, user, cli_ip, cli_port, dst, rp->dst_port, s->client.request.reply);
+    fflush(stdout);
 }
 
 /** envía la respuesta del REQUEST al cliente */
@@ -652,6 +746,9 @@ request_write(struct selector_key *key) {
     if(buffer_can_read(d->wb)) {
         return REQUEST_WRITE;            // escritura parcial
     }
+
+    access_log_register(s);              // registramos el acceso (una vez, con el resultado)
+
     if(d->reply != REQUEST_REP_SUCCESS) {
         return DONE;                     // hubo error: ya avisamos, cerramos
     }
