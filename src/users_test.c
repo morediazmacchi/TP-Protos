@@ -69,6 +69,19 @@ START_TEST (test_users_lleno) {
 }
 END_TEST
 
+START_TEST (test_users_name_at) {
+    users_add("juan", "1");
+    users_add("ana", "2");
+    users_add("pedro", "3");
+    users_del("ana");                      // deja un hueco en el medio de la tabla
+
+    ck_assert_uint_eq(2, users_count());
+    ck_assert_str_eq("juan",  users_name_at(0));
+    ck_assert_str_eq("pedro", users_name_at(1));   // salta el hueco
+    ck_assert_ptr_null(users_name_at(2));          // fuera de rango
+}
+END_TEST
+
 Suite *
 suite(void) {
     Suite *s  = suite_create("users");
@@ -80,6 +93,7 @@ suite(void) {
     tcase_add_test(tc, test_users_del);
     tcase_add_test(tc, test_users_invalidos);
     tcase_add_test(tc, test_users_lleno);
+    tcase_add_test(tc, test_users_name_at);
     suite_add_tcase(s, tc);
 
     return s;

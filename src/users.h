@@ -37,6 +37,12 @@ bool users_check(const char *name, const char *pass);
 /** cantidad de usuarios cargados */
 size_t users_count(void);
 
+/**
+ * nombre del i-ésimo usuario cargado (0 <= i < users_count()), o NULL.
+ * Sirve para recorrer la tabla sin exponerla (lo usa el management).
+ */
+const char *users_name_at(size_t i);
+
 /** borra todos los usuarios (para tests) */
 void users_clear(void);
 

@@ -85,6 +85,20 @@ users_count(void) {
     return count;
 }
 
+const char *
+users_name_at(size_t i) {
+    size_t k = 0;
+    for(int j = 0; j < USERS_MAX; j++) {
+        if(users[j].used) {
+            if(k == i) {
+                return users[j].name;
+            }
+            k++;
+        }
+    }
+    return NULL;
+}
+
 void
 users_clear(void) {
     memset(users, 0, sizeof(users));
