@@ -29,6 +29,7 @@
 #include "users.h"
 #include "selector.h"
 #include "socks5nio.h"
+#include "mgmt.h"
 
 /** lo modifica el handler de señales: tiene que ser volatile sig_atomic_t */
 static volatile sig_atomic_t done = 0;
@@ -127,6 +128,7 @@ main(const int argc, char **argv) {
     selector_status   ss       = SELECTOR_SUCCESS;
     fd_selector       selector = NULL;
 
+    int mng    = -1;
     int server = passive_socket(args.socks_addr, args.socks_port, &err_msg);
     if(server < 0 && strcmp(args.socks_addr, "::") == 0) {
         // la máquina no tiene IPv6: con el default caemos a solo IPv4
@@ -138,6 +140,14 @@ main(const int argc, char **argv) {
     }
     err_msg = NULL;
     fprintf(stdout, "Listening on %s port %hu\n", args.socks_addr, args.socks_port);
+
+    // segundo socket pasivo: el servicio de management (-L / -P)
+    mng = passive_socket(args.mng_addr, args.mng_port, &err_msg);
+    if(mng < 0) {
+        goto finally;
+    }
+    err_msg = NULL;
+    fprintf(stdout, "Management on %s port %hu\n", args.mng_addr, args.mng_port);
 
     // registrar sigterm es útil para terminar el programa normalmente.
     // esto ayuda mucho en herramientas como valgrind.
@@ -171,6 +181,16 @@ main(const int argc, char **argv) {
         err_msg = "registering fd";
         goto finally;
     }
+    const struct fd_handler management = {
+        .handle_read       = mgmt_passive_accept,
+        .handle_write      = NULL,
+        .handle_close      = NULL, // nada que liberar
+    };
+    ss = selector_register(selector, mng, &management, OP_READ, NULL);
+    if(ss != SELECTOR_SUCCESS) {
+        err_msg = "registering management fd";
+        goto finally;
+    }
     while(!done) {
         err_msg = NULL;
         ss = selector_select(selector);
@@ -200,6 +220,9 @@ finally:
 
     if(server >= 0) {
         close(server);
+    }
+    if(mng >= 0) {
+        close(mng);
     }
     return ret;
 }
