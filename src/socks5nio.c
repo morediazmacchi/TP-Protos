@@ -31,6 +31,10 @@
 /** tamaño de cada buffer de I/O por conexión */
 #define BUFFER_SIZE 4096
 
+#define MAX_CLIENTS 500
+
+#define CONNECT_TIMEOUT 10
+
 /** máquina de estados general */
 enum socks_v5state {
     /** lee el saludo del cliente (OP_READ en client_fd) */
@@ -124,6 +128,10 @@ struct socks5 {
     struct addrinfo               ip_ai;
     struct sockaddr_storage       ip_ss;
 
+    time_t                        connect_deadline;
+    bool                          connecting;
+    struct socks5                *conn_prev, *conn_next;
+
     /** maquinas de estados */
     struct state_machine          stm;
 
@@ -154,6 +162,11 @@ struct socks5 {
 
 /** obtiene el struct (socks5 *) desde la llave de selección  */
 #define ATTACHMENT(key) ( (struct socks5 *)(key)->data)
+
+static void     auth_read_init(const unsigned state, struct selector_key *key);
+static unsigned auth_process(struct selector_key *key);
+static void     request_read_init(const unsigned state, struct selector_key *key);
+static unsigned request_process(struct selector_key *key);
 
 ////////////////////////////////////////////////////////////////////////////////
 // HELLO
@@ -247,7 +260,44 @@ hello_write(struct selector_key *key) {
     if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_READ)) {
         return ERROR;
     }
-    return AUTH_READ;
+    auth_read_init(AUTH_READ, key);
+    return auth_process(key);
+}
+
+static void
+log_now(char *when, const size_t len) {
+    const time_t now = time(NULL);
+    struct tm tmv;
+    gmtime_r(&now, &tmv);
+    strftime(when, len, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+}
+
+static void
+log_client(const struct socks5 *s, char *ip, const size_t len, uint16_t *port) {
+    *port = 0;
+    if(s->client_addr.ss_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *) &s->client_addr;
+        inet_ntop(AF_INET, &a->sin_addr, ip, len);
+        *port = ntohs(a->sin_port);
+    } else if(s->client_addr.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *) &s->client_addr;
+        inet_ntop(AF_INET6, &a->sin6_addr, ip, len);
+        *port = ntohs(a->sin6_port);
+    }
+}
+
+static void
+auth_log_failure(const struct socks5 *s, const char *user) {
+    char when[32];
+    log_now(when, sizeof(when));
+
+    char     cli_ip[INET6_ADDRSTRLEN] = "?";
+    uint16_t cli_port;
+    log_client(s, cli_ip, sizeof(cli_ip), &cli_port);
+
+    fprintf(stdout, "%s\t%s\tF\t%s\t%u\n",
+            when, (user[0] != '\0') ? user : "-", cli_ip, cli_port);
+    fflush(stdout);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -266,20 +316,11 @@ auth_read_init(const unsigned state, struct selector_key *key) {
     auth_parser_init(&d->parser);
 }
 
-/** lee el pedido de autenticación y verifica usuario y contraseña */
 static unsigned
-auth_read(struct selector_key *key) {
+auth_process(struct selector_key *key) {
     struct socks5  *s = ATTACHMENT(key);
     struct auth_st *d = &s->client.auth;
     bool  error = false;
-    size_t count;
-
-    uint8_t *ptr = buffer_write_ptr(d->rb, &count);
-    const ssize_t n = recv(key->fd, ptr, count, 0);
-    if(n <= 0) {
-        return ERROR;
-    }
-    buffer_write_adv(d->rb, n);
 
     const enum auth_state st = auth_consume(d->rb, &d->parser, &error);
     if(!auth_is_done(st, &error)) {
@@ -296,6 +337,7 @@ auth_read(struct selector_key *key) {
         strcpy(s->username, d->parser.username);
     } else {
         d->status = AUTH_STATUS_FAILURE;
+        auth_log_failure(s, d->parser.username);
     }
     // ya no necesitamos la contraseña: la borramos de la memoria
     auth_parser_close(&d->parser);
@@ -307,6 +349,21 @@ auth_read(struct selector_key *key) {
         return ERROR;
     }
     return AUTH_WRITE;
+}
+
+/** lee el pedido de autenticación y verifica usuario y contraseña */
+static unsigned
+auth_read(struct selector_key *key) {
+    struct auth_st *d = &ATTACHMENT(key)->client.auth;
+    size_t count;
+
+    uint8_t *ptr = buffer_write_ptr(d->rb, &count);
+    const ssize_t n = recv(key->fd, ptr, count, 0);
+    if(n <= 0) {
+        return ERROR;
+    }
+    buffer_write_adv(d->rb, n);
+    return auth_process(key);
 }
 
 /** envía la respuesta de la autenticación */
@@ -333,7 +390,8 @@ auth_write(struct selector_key *key) {
     if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_READ)) {
         return ERROR;
     }
-    return REQUEST_READ;
+    request_read_init(REQUEST_READ, key);
+    return request_process(key);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -370,6 +428,7 @@ errno_to_reply(const int e) {
         case EHOSTUNREACH: return REQUEST_REP_HOST_UNREACHABLE;
         case ENETUNREACH:  return REQUEST_REP_NET_UNREACHABLE;
         case ETIMEDOUT:    return REQUEST_REP_TTL_EXPIRED;
+        case EAFNOSUPPORT: return REQUEST_REP_ATYP_NOT_SUPPORTED;
         default:           return REQUEST_REP_GENERAL_FAILURE;
     }
 }
@@ -399,19 +458,10 @@ request_reply(struct selector_key *key, struct request_st *d, const uint8_t repl
     return REQUEST_WRITE;
 }
 
-/** lee el pedido del cliente (a dónde conectarse) */
 static unsigned
-request_read(struct selector_key *key) {
+request_process(struct selector_key *key) {
     struct request_st *d = &ATTACHMENT(key)->client.request;
     bool  error = false;
-    size_t count;
-
-    uint8_t *ptr = buffer_write_ptr(d->rb, &count);
-    const ssize_t n = recv(key->fd, ptr, count, 0);
-    if(n <= 0) {
-        return ERROR;
-    }
-    buffer_write_adv(d->rb, n);
 
     const enum request_state st = request_consume(d->rb, &d->parser, &error);
     if(!request_is_done(st, &error)) {
@@ -447,11 +497,62 @@ request_read(struct selector_key *key) {
     return request_connect(key);
 }
 
+/** lee el pedido del cliente (a dónde conectarse) */
+static unsigned
+request_read(struct selector_key *key) {
+    struct request_st *d = &ATTACHMENT(key)->client.request;
+    size_t count;
+
+    uint8_t *ptr = buffer_write_ptr(d->rb, &count);
+    const ssize_t n = recv(key->fd, ptr, count, 0);
+    if(n <= 0) {
+        return ERROR;
+    }
+    buffer_write_adv(d->rb, n);
+    return request_process(key);
+}
+
+static struct socks5 *conn_list = NULL;
+
+static void
+conn_list_add(struct socks5 *s) {
+    s->connect_deadline = time(NULL) + CONNECT_TIMEOUT;
+    if(s->connecting) {
+        return;
+    }
+    s->connecting = true;
+    s->conn_prev  = NULL;
+    s->conn_next  = conn_list;
+    if(conn_list != NULL) {
+        conn_list->conn_prev = s;
+    }
+    conn_list = s;
+}
+
+static void
+conn_list_remove(struct socks5 *s) {
+    if(!s->connecting) {
+        return;
+    }
+    if(s->conn_prev != NULL) {
+        s->conn_prev->conn_next = s->conn_next;
+    } else {
+        conn_list = s->conn_next;
+    }
+    if(s->conn_next != NULL) {
+        s->conn_next->conn_prev = s->conn_prev;
+    }
+    s->connecting = false;
+    s->conn_prev  = NULL;
+    s->conn_next  = NULL;
+}
+
 /** connect no bloqueante a s->conn_try; si falla al toque prueba la siguiente */
 static unsigned
 request_try_connect(struct selector_key *key) {
     struct socks5     *s = ATTACHMENT(key);
     struct request_st *d = &s->client.request;
+    int last_error = 0;
 
     while(s->conn_try != NULL) {
         struct addrinfo *ai = s->conn_try;
@@ -459,9 +560,11 @@ request_try_connect(struct selector_key *key) {
 
         const int origin = socket(ai->ai_family, SOCK_STREAM, IPPROTO_TCP);
         if(origin == -1) {
+            last_error = errno;
             continue;
         }
         if(selector_fd_set_nio(origin) == -1) {
+            last_error = errno;
             close(origin);
             continue;
         }
@@ -475,13 +578,15 @@ request_try_connect(struct selector_key *key) {
             if(SELECTOR_SUCCESS != selector_register(key->s, origin, &socks5_handler,
                                                      OP_WRITE, s)) {
                 close(origin);
-                return ERROR;
+                return request_reply(key, d, REQUEST_REP_GENERAL_FAILURE);
             }
             s->origin_fd   = origin;
             s->references += 1;             // ahora dos fds apuntan al struct
+            conn_list_add(s);
             return REQUEST_CONNECTING;
         }
         // falló al toque: probamos la siguiente dirección
+        last_error = errno;
         close(origin);
     }
     // se agotaron todas las direcciones posibles
@@ -489,7 +594,8 @@ request_try_connect(struct selector_key *key) {
         freeaddrinfo(s->origin_resolution);
         s->origin_resolution = NULL;
     }
-    return request_reply(key, d, REQUEST_REP_HOST_UNREACHABLE);
+    return request_reply(key, d, (last_error != 0) ? errno_to_reply(last_error)
+                                                   : REQUEST_REP_HOST_UNREACHABLE);
 }
 
 /** destino por IP directa: arma un addrinfo de una sola dirección y conecta */
@@ -566,6 +672,45 @@ request_resolv_done(struct selector_key *key) {
     return request_try_connect(key);
 }
 
+static unsigned
+request_connect_failed(struct selector_key *key, const int error) {
+    struct socks5     *s = ATTACHMENT(key);
+    struct request_st *d = &s->client.request;
+
+    // esta dirección no anduvo: tiramos este socket...
+    selector_unregister_fd(key->s, s->origin_fd);  // llama al close -> baja una referencia
+    close(s->origin_fd);
+    s->origin_fd = -1;
+    // ...y probamos la siguiente dirección, si queda
+    if(s->conn_try != NULL) {
+        return request_try_connect(key);
+    }
+    // no quedan más: le avisamos el error al cliente
+    if(s->origin_resolution != NULL) {
+        freeaddrinfo(s->origin_resolution);
+        s->origin_resolution = NULL;
+    }
+    d->reply = errno_to_reply(error);
+    if(-1 == request_marshall(d->wb, d->reply, NULL, 0)) {
+        return ERROR;
+    }
+    if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_WRITE)) {
+        return ERROR;
+    }
+    return REQUEST_WRITE;
+}
+
+static unsigned
+request_connect_timeout(struct selector_key *key) {
+    return request_connect_failed(key, ETIMEDOUT);
+}
+
+static void
+request_connecting_departure(const unsigned state, struct selector_key *key) {
+    (void) state;
+    conn_list_remove(ATTACHMENT(key));
+}
+
 /** el connect no bloqueante terminó: si falló y quedan IPs, probamos otra */
 static unsigned
 request_connecting(struct selector_key *key) {
@@ -579,27 +724,7 @@ request_connecting(struct selector_key *key) {
     }
 
     if(error != 0) {
-        // esta dirección no anduvo: tiramos este socket...
-        selector_unregister_fd(key->s, s->origin_fd);  // llama al close -> baja una referencia
-        close(s->origin_fd);
-        s->origin_fd = -1;
-        // ...y probamos la siguiente dirección, si queda
-        if(s->conn_try != NULL) {
-            return request_try_connect(key);
-        }
-        // no quedan más: le avisamos el error al cliente
-        if(s->origin_resolution != NULL) {
-            freeaddrinfo(s->origin_resolution);
-            s->origin_resolution = NULL;
-        }
-        d->reply = errno_to_reply(error);
-        if(-1 == request_marshall(d->wb, d->reply, NULL, 0)) {
-            return ERROR;
-        }
-        if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_WRITE)) {
-            return ERROR;
-        }
-        return REQUEST_WRITE;
+        return request_connect_failed(key, error);
     }
 
     // ÉXITO: ya conectamos
@@ -635,23 +760,12 @@ request_connecting(struct selector_key *key) {
 static void
 access_log_register(struct socks5 *s) {
     char when[32];
-    const time_t now = time(NULL);
-    struct tm tmv;
-    gmtime_r(&now, &tmv);
-    strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+    log_now(when, sizeof(when));
 
     // IP y puerto del cliente
     char     cli_ip[INET6_ADDRSTRLEN] = "?";
-    uint16_t cli_port = 0;
-    if(s->client_addr.ss_family == AF_INET) {
-        struct sockaddr_in *a = (struct sockaddr_in *) &s->client_addr;
-        inet_ntop(AF_INET, &a->sin_addr, cli_ip, sizeof(cli_ip));
-        cli_port = ntohs(a->sin_port);
-    } else if(s->client_addr.ss_family == AF_INET6) {
-        struct sockaddr_in6 *a = (struct sockaddr_in6 *) &s->client_addr;
-        inet_ntop(AF_INET6, &a->sin6_addr, cli_ip, sizeof(cli_ip));
-        cli_port = ntohs(a->sin6_port);
-    }
+    uint16_t cli_port;
+    log_client(s, cli_ip, sizeof(cli_ip), &cli_port);
 
     // destino: si fue un nombre lo logueamos tal cual; si fue IP, la pasamos a texto
     const struct request_parser *rp = &s->client.request.parser;
@@ -804,6 +918,8 @@ copy_write(struct selector_key *key) {
         // error real: este lado queda inservible para escribir
         c->duplex &= ~OP_WRITE;
         shutdown(*c->fd, SHUT_WR);
+        c->other->duplex &= ~OP_READ;
+        shutdown(*c->other->fd, SHUT_RD);
     } else {
         buffer_read_adv(c->wb, n);
     }
@@ -821,14 +937,12 @@ static const struct state_definition client_statbl[] = {
         .on_write_ready   = hello_write,
     }, {
         .state            = AUTH_READ,
-        .on_arrival       = auth_read_init,
         .on_read_ready    = auth_read,
     }, {
         .state            = AUTH_WRITE,
         .on_write_ready   = auth_write,
     }, {
         .state            = REQUEST_READ,
-        .on_arrival       = request_read_init,
         .on_read_ready    = request_read,
     }, {
         .state            = REQUEST_RESOLV,
@@ -836,6 +950,8 @@ static const struct state_definition client_statbl[] = {
     }, {
         .state            = REQUEST_CONNECTING,
         .on_write_ready   = request_connecting,
+        .on_block_ready   = request_connect_timeout,
+        .on_departure     = request_connecting_departure,
     }, {
         .state            = REQUEST_WRITE,
         .on_write_ready   = request_write,
@@ -913,6 +1029,7 @@ socks5_destroy(struct socks5 *s) {
     if(s == NULL) {
         // nada para hacer
     } else if(s->references == 1) {
+        conn_list_remove(s);
         metrics_connection_closed();
         if(pool_size < max_pool) {
             if(s->origin_resolution != NULL) {
@@ -957,6 +1074,9 @@ socksv5_passive_accept(struct selector_key *key) {
     const int client = accept(key->fd, (struct sockaddr*) &client_addr,
                                                           &client_addr_len);
     if(client == -1) {
+        goto fail;
+    }
+    if(metrics_get_concurrent() >= MAX_CLIENTS) {
         goto fail;
     }
     if(selector_fd_set_nio(client) == -1) {
@@ -1032,6 +1152,23 @@ socksv5_done(struct selector_key* key) {
                 abort();
             }
             close(fds[i]);
+        }
+    }
+}
+
+void
+socksv5_timeouts(fd_selector selector) {
+    const time_t now = time(NULL);
+    struct socks5 *next;
+    for(struct socks5 *s = conn_list; s != NULL; s = next) {
+        next = s->conn_next;
+        if(s->connect_deadline <= now) {
+            struct selector_key key = {
+                .s    = selector,
+                .fd   = s->client_fd,
+                .data = s,
+            };
+            socksv5_block(&key);
         }
     }
 }

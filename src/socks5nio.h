@@ -9,4 +9,6 @@ void socksv5_passive_accept(struct selector_key *key);
 /** libera los structs que quedaron guardados en el pool */
 void socksv5_pool_destroy(void);
 
+void socksv5_timeouts(fd_selector selector);
+
 #endif

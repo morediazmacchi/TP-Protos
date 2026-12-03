@@ -151,7 +151,7 @@ main(const int argc, char **argv) {
     const struct selector_init conf = {
         .signal = SIGALRM,
         .select_timeout = {
-            .tv_sec  = 10,
+            .tv_sec  = 1,
             .tv_nsec = 0,
         },
     };
@@ -192,6 +192,7 @@ main(const int argc, char **argv) {
             err_msg = "serving";
             goto finally;
         }
+        socksv5_timeouts(selector);
     }
 
 finally:
