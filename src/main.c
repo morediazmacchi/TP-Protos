@@ -24,6 +24,7 @@
 #include <sys/socket.h>  // socket
 #include <netinet/in.h>
 #include <netdb.h>       // getaddrinfo
+#include <sys/resource.h> // setrlimit (limite de fds)
 
 #include "args.h"
 #include "users.h"
@@ -107,6 +108,17 @@ int
 main(const int argc, char **argv) {
     struct socks5args args;
     parse_args(argc, argv, &args);
+
+    // Subimos el límite de descriptores al máximo permitido: cada conexión usa
+    // 2 fds (cliente + origin), así que para aguantar >500 clientes necesitamos
+    // bastantes. El techo real igual lo pone el selector (pselect => FD_SETSIZE).
+    struct rlimit rl;
+    if(getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        rl.rlim_cur = rl.rlim_max;
+        if(setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+            fprintf(stderr, "warning: no se pudo subir el limite de fds\n");
+        }
+    }
 
     // cargamos los usuarios de -u. parse_args deja en NULL los que no se usaron
     for(int i = 0; i < MAX_USERS && args.users[i].name != NULL; i++) {
