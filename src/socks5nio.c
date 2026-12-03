@@ -33,59 +33,16 @@
 
 /** máquina de estados general */
 enum socks_v5state {
-    /**
-     * recibe el mensaje `hello' del cliente, y lo procesa
-     *
-     * Intereses:
-     *     - OP_READ sobre client_fd
-     *
-     * Transiciones:
-     *   - HELLO_READ  mientras el mensaje no esté completo
-     *   - HELLO_WRITE cuando está completo
-     *   - ERROR       ante cualquier error (IO/parseo)
-     */
+    /** lee el saludo del cliente (OP_READ en client_fd) */
     HELLO_READ,
 
-    /**
-     * envía la respuesta del `hello' al cliente.
-     *
-     * Intereses:
-     *     - OP_WRITE sobre client_fd
-     *
-     * Transiciones:
-     *   - HELLO_WRITE  mientras queden bytes por enviar
-     *   - AUTH_READ    cuando se enviaron todos los bytes y el método es USERPASS
-     *   - DONE         cuando se enviaron todos los bytes y no hay método aceptable
-     *   - ERROR        ante cualquier error de IO
-     */
+    /** responde el método elegido (OP_WRITE en client_fd) */
     HELLO_WRITE,
 
-    /**
-     * recibe el pedido de autenticación usuario/contraseña (RFC 1929)
-     *
-     * Intereses:
-     *     - OP_READ sobre client_fd
-     *
-     * Transiciones:
-     *   - AUTH_READ   mientras el mensaje no esté completo
-     *   - AUTH_WRITE  cuando está completo (con éxito o no)
-     *   - ERROR       ante cualquier error (IO/parseo)
-     */
+    /** lee usuario y contraseña, RFC 1929 (OP_READ en client_fd) */
     AUTH_READ,
 
-    /**
-     * envía la respuesta de la autenticación
-     *
-     * Intereses:
-     *     - OP_WRITE sobre client_fd
-     *
-     * Transiciones:
-     *   - AUTH_WRITE  mientras queden bytes por enviar
-     *   - DONE        cuando se enviaron todos los bytes
-     *                 (si falló: el RFC pide cerrar la conexión;
-     *                  si salió bien: TODO paso 3, REQUEST_READ)
-     *   - ERROR       ante cualquier error de IO
-     */
+    /** responde el resultado del AUTH (OP_WRITE en client_fd) */
     AUTH_WRITE,
 
     /** lee el pedido: a dónde conectarse */
@@ -147,12 +104,8 @@ struct copy {
 };
 
 /*
- * Si bien cada estado tiene su propio struct que le da un alcance
- * acotado, disponemos de la siguiente estructura para hacer una única
- * alocación cuando recibimos la conexión.
- *
- * Se utiliza un contador de referencias (references) para saber cuando debemos
- * liberarlo finalmente, y un pool para reusar alocaciones previas.
+ * Todo lo de una conexión, alocado una sola vez. Se libera cuando
+ * references llega a 0 y se reusa a través del pool.
  */
 struct socks5 {
     /** información del cliente */
@@ -165,7 +118,7 @@ struct socks5 {
     /** información del origin server */
     int                           origin_fd;
 
-    /** requisito 4: cursor para ir probando las IPs resueltas de un FQDN */
+    /** próxima dirección a probar en el connect */
     struct addrinfo              *conn_try;
     /** addrinfo "a mano" para el caso de IP directa (una sola dirección) */
     struct addrinfo               ip_ai;
@@ -174,8 +127,7 @@ struct socks5 {
     /** maquinas de estados */
     struct state_machine          stm;
 
-    /** usuario autenticado ('\0' si todavía no hay). Fuera de la union:
-     *  lo necesitamos después del AUTH (log de accesos). */
+    /** usuario autenticado, fuera de la union porque lo usa el log */
     char                          username[USERS_MAX_LEN + 1];
 
     /** estados para el client_fd */
@@ -258,13 +210,11 @@ hello_read(struct selector_key *key) {
         return ERROR;
     }
 
-    // armamos la respuesta, incluso si es 0xFF: el RFC pide avisarle
-    // al cliente antes de cerrar (el ejemplo de la cátedra cerraba directo)
+    // respondemos incluso con 0xFF: el RFC pide avisar antes de cerrar
     if(-1 == hello_marshall(d->wb, d->method)) {
         return ERROR;
     }
-    // antes de devolver HELLO_WRITE cambiamos el interés: HELLO_WRITE
-    // solo sabe escribir, y un evento de lectura ahí haría abort()
+    // HELLO_WRITE solo maneja escritura
     if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
         return ERROR;
     }
@@ -278,8 +228,7 @@ hello_write(struct selector_key *key) {
     size_t count;
 
     uint8_t *ptr = buffer_read_ptr(d->wb, &count);
-    // MSG_NOSIGNAL: si el cliente ya cerró, send devuelve -1 en vez de
-    // matar el proceso con SIGPIPE
+    // MSG_NOSIGNAL: evita SIGPIPE si el cliente ya cerró
     const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
     if(n == -1) {
         return ERROR;
@@ -388,7 +337,7 @@ auth_write(struct selector_key *key) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Handlers top level (declaración adelantada: el REQUEST los usa al conectar)
+// Handlers top level (los usa el REQUEST al registrar el origin)
 ////////////////////////////////////////////////////////////////////////////////
 
 static void socksv5_read   (struct selector_key *key);
@@ -443,7 +392,8 @@ request_reply(struct selector_key *key, struct request_st *d, const uint8_t repl
     if(-1 == request_marshall(d->wb, reply, NULL, 0)) {
         return ERROR;
     }
-    if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
+    // puede venir del evento del origin_fd: el interés va sobre client_fd
+    if(SELECTOR_SUCCESS != selector_set_interest(key->s, ATTACHMENT(key)->client_fd, OP_WRITE)) {
         return ERROR;
     }
     return REQUEST_WRITE;
@@ -469,7 +419,7 @@ request_read(struct selector_key *key) {
     }
     if(error) {
         if(st == REQUEST_ERROR_UNSUPPORTED_VERSION) {
-            return ERROR;   // no es SOCKS5: cerramos sin responder (como HELLO/AUTH)
+            return ERROR;   // no es SOCKS5: cerramos sin responder
         }
         return request_reply(key, d, REQUEST_REP_ATYP_NOT_SUPPORTED);
     }
@@ -497,11 +447,7 @@ request_read(struct selector_key *key) {
     return request_connect(key);
 }
 
-/**
- * intenta el connect no bloqueante a la dirección actual (s->conn_try).
- * Si una no se puede ni arrancar, prueba la siguiente de la lista.
- * Requisito 4: si el FQDN resolvió a varias IPs, las vamos probando.
- */
+/** connect no bloqueante a s->conn_try; si falla al toque prueba la siguiente */
 static unsigned
 request_try_connect(struct selector_key *key) {
     struct socks5     *s = ATTACHMENT(key);
@@ -607,7 +553,7 @@ request_resolv_blocking(void *data) {
     return NULL;
 }
 
-/** el hilo terminó: si resolvió, probamos conectar (la primera; si falla, las otras) */
+/** el hilo terminó de resolver: probamos conectar */
 static unsigned
 request_resolv_done(struct selector_key *key) {
     struct socks5     *s = ATTACHMENT(key);
@@ -637,7 +583,7 @@ request_connecting(struct selector_key *key) {
         selector_unregister_fd(key->s, s->origin_fd);  // llama al close -> baja una referencia
         close(s->origin_fd);
         s->origin_fd = -1;
-        // ...y si quedan más direcciones, probamos la siguiente (requisito 4)
+        // ...y probamos la siguiente dirección, si queda
         if(s->conn_try != NULL) {
             return request_try_connect(key);
         }
@@ -685,11 +631,7 @@ request_connecting(struct selector_key *key) {
     return REQUEST_WRITE;
 }
 
-/**
- * registra UNA línea en el log de accesos (requisito 8 del enunciado):
- * quién (usuario), a dónde (destino:puerto), cuándo (fecha) y cómo salió (status).
- * Formato (decisión de diseño): fecha  usuario  A  ip_cli  puerto_cli  destino  puerto  status
- */
+/** log de accesos: fecha usuario A ip_cli puerto_cli destino puerto status */
 static void
 access_log_register(struct socks5 *s) {
     char when[32];
@@ -806,11 +748,7 @@ copy_init(const unsigned state, struct selector_key *key) {
     copy_compute_interests(key->s, o);
 }
 
-/**
- * cierra la escritura de un lado SOLO si ya no va a recibir más datos:
- * su buffer de salida está vacío Y quien lo llena ya dejó de leer.
- * Así no perdemos los últimos bytes (bug que marcó la review).
- */
+/** hace shutdown(SHUT_WR) de un lado cuando ya mandó todo y no le llega más */
 static unsigned
 copy_after(struct selector_key *key, struct copy *c) {
     struct copy *sides[2] = { c, c->other };
@@ -842,8 +780,7 @@ copy_read(struct selector_key *key) {
         return COPY;                       // todavía no había nada; reintentamos luego
     }
     if(n <= 0) {
-        // este lado no manda más: cerramos SOLO su lectura.
-        // el otro lado terminará de drenar su buffer antes de cerrarse.
+        // EOF: cerramos solo la lectura; el otro lado drena su buffer
         c->duplex &= ~OP_READ;
         shutdown(*c->fd, SHUT_RD);
     } else {
@@ -957,8 +894,6 @@ socks5_new(const int client_fd) {
     ret->references = 1;
 
     metrics_connection_opened();
-    fprintf(stderr, "[metricas] + conexion   concurrentes=%lu historicas=%lu\n",
-            metrics_get_concurrent(), metrics_get_historic());  // TEMP: hasta tener la mitad B
     return ret;
 }
 
@@ -972,18 +907,13 @@ socks5_destroy_(struct socks5* s) {
     free(s);
 }
 
-/**
- * destruye un  `struct socks5', tiene en cuenta las referencias
- * y el pool de objetos.
- */
+/** destruye un `struct socks5' teniendo en cuenta referencias y pool */
 static void
 socks5_destroy(struct socks5 *s) {
     if(s == NULL) {
         // nada para hacer
     } else if(s->references == 1) {
         metrics_connection_closed();
-        fprintf(stderr, "[metricas] - conexion   concurrentes=%lu bytes=%lu\n",
-                metrics_get_concurrent(), metrics_get_bytes());  // TEMP: hasta tener la mitad B
         if(pool_size < max_pool) {
             if(s->origin_resolution != NULL) {
                 freeaddrinfo(s->origin_resolution);
@@ -1016,7 +946,6 @@ socksv5_pool_destroy(void) {
 // son los que emiten los eventos a la maquina de estados.
 ////////////////////////////////////////////////////////////////////////////////
 
-/* socksv5_* y socks5_handler se declararon más arriba (los usa el REQUEST) */
 
 /** Intenta aceptar la nueva conexión entrante*/
 void

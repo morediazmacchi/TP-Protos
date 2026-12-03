@@ -1,15 +1,5 @@
 /**
- * main.c - servidor proxy socks concurrente
- *
- * Interpreta los argumentos de línea de comandos, y monta un socket
- * pasivo.
- *
- * Todas las conexiones entrantes se manejarán en éste hilo.
- *
- * Se descargará en otro hilos las operaciones bloqueantes (resolución de
- * DNS utilizando getaddrinfo), pero toda esa complejidad está oculta en
- * el selector.
- *
+ * main.c - servidor proxy SOCKSv5 concurrente (un solo hilo + selector).
  * Basado en el ejemplo provisto por la cátedra.
  */
 #include <stdio.h>
@@ -42,13 +32,8 @@ sigterm_handler(const int signal) {
 }
 
 /**
- * Crea un socket pasivo escuchando en addr:port.
- *
- * Usa getaddrinfo para aceptar tanto direcciones IPv4 ("0.0.0.0") como
- * IPv6 ("::"). Si es IPv6, apaga IPV6_V6ONLY: así el mismo socket atiende
- * también clientes IPv4 (llegan como ::ffff:a.b.c.d).
- *
- * Devuelve el fd, o -1 y deja el motivo en *err_msg.
+ * socket pasivo no bloqueante en addr:port (IPv4 o IPv6; en IPv6 también
+ * acepta IPv4). Devuelve el fd, o -1 con el motivo en *err_msg.
  */
 static int
 passive_socket(const char *addr, const unsigned short port, const char **err_msg) {
@@ -82,8 +67,7 @@ passive_socket(const char *addr, const unsigned short port, const char **err_msg
         *err_msg = "unable to bind socket";
         goto fail;
     }
-    // SOMAXCONN en vez de 20: con cientos de clientes conectándose a la vez,
-    // una cola chica hace que el kernel descarte conexiones
+    // cola grande: muchos clientes pueden conectarse a la vez
     if(listen(fd, SOMAXCONN) < 0) {
         *err_msg = "unable to listen";
         goto fail;
@@ -109,9 +93,7 @@ main(const int argc, char **argv) {
     struct socks5args args;
     parse_args(argc, argv, &args);
 
-    // Subimos el límite de descriptores al máximo permitido: cada conexión usa
-    // 2 fds (cliente + origin), así que para aguantar >500 clientes necesitamos
-    // bastantes. El techo real igual lo pone el selector (pselect => FD_SETSIZE).
+    // cada conexión usa 2 fds: subimos el límite al máximo permitido
     struct rlimit rl;
     if(getrlimit(RLIMIT_NOFILE, &rl) == 0) {
         rl.rlim_cur = rl.rlim_max;

@@ -1,18 +1,7 @@
 /**
- * client.c -- cliente del protocolo de monitoreo y configuración de socks5d
- *
- * Uso:
- *   client [-h] [-v] [-L <addr>] [-P <port>] -u <user>:<pass> <comando> [args...]
- *
- * Ejemplos:
- *   client -u admin:1234 stats
- *   client -u admin:1234 users
- *   client -u admin:1234 adduser pedro 4321
- *   client -u admin:1234 deluser pedro
- *
- * Se conecta, se autentica, manda UN comando, imprime la respuesta y cierra.
- * Al ser un programa interactivo de un solo usuario, usa sockets bloqueantes:
- * el requisito de no bloquear es del servidor.
+ * client.c -- cliente del protocolo de management de socks5d.
+ *   client [-L addr] [-P port] -u user:pass <comando> [args...]
+ * Manda un comando, imprime la respuesta y cierra (sockets bloqueantes).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -138,7 +127,7 @@ main(int argc, char **argv) {
         return 1;
     }
 
-    char line[LINE_MAX_LEN];
+    char line[LINE_MAX_LEN] = "";
     int  ret = 1;
 
     // 1. saludo del servidor

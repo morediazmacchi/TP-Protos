@@ -1,14 +1,6 @@
 /**
- * mgmt.c -- servidor del protocolo de monitoreo y configuración
- *
- * Cada conexión de administración es una máquina de estados chiquita:
- *
- *   MGMT_WRITE  manda lo que haya en el buffer de salida (el saludo, o la
- *               respuesta a un comando)
- *   MGMT_READ   lee bytes, arma líneas y ejecuta cada comando completo
- *
- * Arranca en MGMT_WRITE porque en este protocolo habla primero el servidor
- * (manda un saludo, como POP3 o SMTP).
+ * mgmt.c -- servidor del protocolo de monitoreo y configuración.
+ * Arranca en MGMT_WRITE porque el servidor saluda primero.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,9 +32,9 @@
 #define MGMT_MAX_ARGS   4
 
 enum mgmt_state {
-    /** manda el buffer de salida. Transiciones: MGMT_WRITE, MGMT_READ, MGMT_DONE, MGMT_ERROR */
+    /** manda el buffer de salida */
     MGMT_WRITE,
-    /** lee y ejecuta comandos. Transiciones: MGMT_READ, MGMT_WRITE, MGMT_DONE, MGMT_ERROR */
+    /** lee y ejecuta comandos */
     MGMT_READ,
     MGMT_DONE,
     MGMT_ERROR,
@@ -75,11 +67,7 @@ struct mgmt {
 // Respuestas
 ////////////////////////////////////////////////////////////////////////////////
 
-/**
- * agrega texto con formato (como printf) al buffer de salida.
- * El buffer es grande (32 KB) para que entre cualquier respuesta;
- * si igual no entrara, se recorta.
- */
+/** agrega texto con formato al buffer de salida (si no entra, se recorta) */
 static void
 reply(struct mgmt *m, const char *fmt, ...) {
     size_t n;
@@ -238,11 +226,7 @@ execute(struct mgmt *m, char *line) {
 // Lectura de líneas
 ////////////////////////////////////////////////////////////////////////////////
 
-/**
- * pasa bytes del buffer de entrada a m->line hasta encontrar un '\n'.
- * Devuelve true si quedó una línea completa (sin el \r\n).
- * Los bytes que vengan después quedan en el buffer.
- */
+/** arma m->line hasta el '\n'; true si quedó una línea completa */
 static bool
 next_line(struct mgmt *m) {
     while(buffer_can_read(&m->rb)) {
@@ -263,11 +247,7 @@ next_line(struct mgmt *m) {
     return false;
 }
 
-/**
- * ejecuta las líneas completas que haya en el buffer de entrada.
- * Apenas un comando genera respuesta, pasa a mandarla (MGMT_WRITE); los
- * comandos que hayan llegado pegados se procesan cuando termine de mandarla.
- */
+/** ejecuta líneas hasta que una genera respuesta; el resto espera en el buffer */
 static unsigned
 process(struct selector_key *key) {
     struct mgmt *m = ATTACHMENT(key);
