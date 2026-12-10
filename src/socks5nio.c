@@ -247,6 +247,9 @@ hello_write(struct selector_key *key) {
     // MSG_NOSIGNAL: evita SIGPIPE si el cliente ya cerró
     const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
     if(n == -1) {
+        if(errno == EAGAIN || errno == EWOULDBLOCK) {
+            return HELLO_WRITE;
+        }
         return ERROR;
     }
     buffer_read_adv(d->wb, n);
@@ -378,6 +381,9 @@ auth_write(struct selector_key *key) {
     uint8_t *ptr = buffer_read_ptr(d->wb, &count);
     const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
     if(n == -1) {
+        if(errno == EAGAIN || errno == EWOULDBLOCK) {
+            return AUTH_WRITE;
+        }
         return ERROR;
     }
     buffer_read_adv(d->wb, n);
@@ -798,6 +804,9 @@ request_write(struct selector_key *key) {
     uint8_t *ptr = buffer_read_ptr(d->wb, &count);
     const ssize_t n = send(s->client_fd, ptr, count, MSG_NOSIGNAL);
     if(n == -1) {
+        if(errno == EAGAIN || errno == EWOULDBLOCK) {
+            return REQUEST_WRITE;
+        }
         return ERROR;
     }
     buffer_read_adv(d->wb, n);
