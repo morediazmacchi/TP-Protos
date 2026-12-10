@@ -25,7 +25,7 @@ usage(const char *progname) {
         "   -h               Imprime la ayuda y termina.\n"
         "   -L <conf addr>   Dirección del servicio de management (default " DEFAULT_ADDR ").\n"
         "   -P <conf port>   Puerto del servicio de management (default " DEFAULT_PORT ").\n"
-        "   -u <user>:<pass> Credenciales de administración.\n"
+        "   -u <user>:<pass> Credenciales de administrador (las de -a del servidor).\n"
         "   -v               Imprime información sobre la versión y termina.\n"
         "\n"
         "Comandos:\n"
@@ -76,6 +76,64 @@ connect_to(const char *addr, const char *port) {
     return fd;
 }
 
+static const struct {
+    const char *name;
+    int         args;
+} commands[] = {
+    { "stats",   0 },
+    { "users",   0 },
+    { "adduser", 2 },
+    { "deluser", 1 },
+};
+
+static int
+find_command(const char *name, const int args) {
+    for(size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        if(strcasecmp(name, commands[i].name) == 0) {
+            return commands[i].args == args ? (int) i : -2;
+        }
+    }
+    return -1;
+}
+
+static void
+print_error(const char *line) {
+    static const struct {
+        const char *server;
+        const char *human;
+    } errors[] = {
+        { "invalid credentials",      "usuario o contraseña de administrador incorrectos" },
+        { "user already exists",      "el usuario ya existe" },
+        { "user table is full",       "no hay lugar para más usuarios" },
+        { "invalid user or password", "usuario o contraseña inválidos" },
+        { "no such user",             "el usuario no existe" },
+    };
+    const char *msg = (strncmp(line, "-ERR ", 5) == 0) ? line + 5 : line;
+    for(size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        if(strcmp(msg, errors[i].server) == 0) {
+            msg = errors[i].human;
+            break;
+        }
+    }
+    fprintf(stderr, "Error: %s\n", msg);
+}
+
+static void
+human_bytes(const unsigned long bytes, char *out, const size_t len) {
+    static const char *units[] = { "B", "KB", "MB", "GB", "TB" };
+    double value = (double) bytes;
+    size_t u     = 0;
+    while(value >= 1024 && u < 4) {
+        value /= 1024;
+        u++;
+    }
+    if(u == 0) {
+        snprintf(out, len, "%lu B", bytes);
+    } else {
+        snprintf(out, len, "%.2f %s", value, units[u]);
+    }
+}
+
 /** lee una línea del servidor y le saca el \r\n. Devuelve 0 o -1 si se cortó */
 static int
 read_line(FILE *in, char *line, size_t size) {
@@ -84,6 +142,58 @@ read_line(FILE *in, char *line, size_t size) {
         return -1;
     }
     line[strcspn(line, "\r\n")] = '\0';
+    return 0;
+}
+
+static int
+print_stats(const char *line) {
+    unsigned long historic, concurrent, bytes, users;
+    if(4 != sscanf(line, "+OK historic=%lu concurrent=%lu bytes=%lu users=%lu",
+                   &historic, &concurrent, &bytes, &users)) {
+        fprintf(stderr, "respuesta inesperada del servidor: %s\n", line);
+        return 1;
+    }
+    char human[32];
+    human_bytes(bytes, human, sizeof(human));
+    printf("Conexiones históricas:   %lu\n", historic);
+    printf("Conexiones concurrentes: %lu\n", concurrent);
+    printf("Bytes transferidos:      %lu (%s)\n", bytes, human);
+    printf("Usuarios del proxy:      %lu\n", users);
+    return 0;
+}
+
+static int
+print_users(FILE *in, const char *line) {
+    size_t n = 0;
+    if(1 != sscanf(line, "+OK %zu users", &n)) {
+        fprintf(stderr, "respuesta inesperada del servidor: %s\n", line);
+        return 1;
+    }
+    if(n == 0) {
+        printf("No hay usuarios del proxy.\n");
+    } else {
+        printf("Usuarios del proxy (%zu):\n", n);
+    }
+    char name[LINE_MAX_LEN];
+    while(read_line(in, name, sizeof(name)) == 0 && strcmp(name, ".") != 0) {
+        printf("  %s\n", name);
+    }
+    return 0;
+}
+
+static int
+print_result(FILE *in, const char *line, char **cmd) {
+    if(strcasecmp(cmd[0], "stats") == 0) {
+        return print_stats(line);
+    }
+    if(strcasecmp(cmd[0], "users") == 0) {
+        return print_users(in, line);
+    }
+    if(strcasecmp(cmd[0], "adduser") == 0) {
+        printf("Usuario %s agregado.\n", cmd[1]);
+    } else {
+        printf("Usuario %s borrado.\n", cmd[1]);
+    }
     return 0;
 }
 
@@ -105,6 +215,17 @@ main(int argc, char **argv) {
         }
     }
     if(cred == NULL || optind >= argc) {
+        usage(argv[0]);
+        return 1;
+    }
+    const int cmd = find_command(argv[optind], argc - optind - 1);
+    if(cmd == -1) {
+        fprintf(stderr, "comando desconocido: %s\n", argv[optind]);
+        usage(argv[0]);
+        return 1;
+    }
+    if(cmd == -2) {
+        fprintf(stderr, "cantidad de argumentos incorrecta para %s\n", argv[optind]);
         usage(argv[0]);
         return 1;
     }
@@ -142,7 +263,7 @@ main(int argc, char **argv) {
         goto finally;
     }
     if(strncmp(line, "+OK", 3) != 0) {
-        fprintf(stderr, "%s\n", line);
+        print_error(line);
         goto finally;
     }
 
@@ -153,14 +274,10 @@ main(int argc, char **argv) {
     if(read_line(in, line, sizeof(line)) == -1) {
         goto finally;
     }
-    printf("%s\n", line);
-    ret = (strncmp(line, "+OK", 3) == 0) ? 0 : 1;
-
-    // USERS responde varias líneas, terminadas por una que tiene solo "."
-    if(ret == 0 && strcasecmp(argv[optind], "users") == 0) {
-        while(read_line(in, line, sizeof(line)) == 0 && strcmp(line, ".") != 0) {
-            printf("%s\n", line);
-        }
+    if(strncmp(line, "+OK", 3) != 0) {
+        print_error(line);
+    } else {
+        ret = print_result(in, line, argv + optind);
     }
 
     // 4. despedida

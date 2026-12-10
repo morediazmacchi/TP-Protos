@@ -51,6 +51,7 @@ Los objetos intermedios van a `obj/`.
 ```
 ./bin/socks5d [-h] [-v] [-N] [-l <SOCKS addr>] [-p <SOCKS port>]
               [-L <conf addr>] [-P <conf port>] [-u <user>:<pass>]...
+              [-a <user>:<pass>]...
 ```
 
 | Opción | Descripción | Default |
@@ -62,13 +63,18 @@ Los objetos intermedios van a `obj/`.
 | `-L <addr>` | Dirección del servicio de management | `127.0.0.1` |
 | `-P <port>` | Puerto del servicio de management | `8080` |
 | `-u <user>:<pass>` | Usuario habilitado para usar el proxy. Se puede repetir hasta 10 veces | |
+| `-a <user>:<pass>` | Administrador del servicio de management. Se puede repetir hasta 10 veces | |
 | `-N` | Deshabilita los disectores de credenciales | |
 
 Ejemplo:
 
 ```
-./bin/socks5d -u juan:1234 -u admin:secreto > access.log
+./bin/socks5d -u juan:1234 -u ana:abcd -a admin:secreto > access.log
 ```
+
+Para cerrarlo, Ctrl+C (SIGINT) o SIGTERM: deja de aceptar conexiones nuevas y
+termina cuando se cierran las que están activas. Una segunda señal lo corta en
+el momento.
 
 El registro de accesos sale por salida estándar, una línea por conexión,
 separado por tabs:
@@ -95,7 +101,8 @@ curl -x socks5h://juan:1234@localhost:1080 http://example.com
 ```
 
 `-L` y `-P` tienen los mismos defaults que en el servidor. Las credenciales
-son las de cualquier usuario del proxy.
+son las de un administrador (`-a` en el servidor). Los usuarios del proxy no
+pueden administrarlo.
 
 | Comando | Qué hace |
 | --- | --- |
@@ -112,7 +119,17 @@ Ejemplos:
 ./bin/client -u admin:secreto deluser juan
 ```
 
-Devuelve 0 si el servidor respondió `+OK` y 1 si no.
+Por ejemplo, `stats` muestra:
+
+```
+Conexiones históricas:   12
+Conexiones concurrentes: 3
+Bytes transferidos:      5000567 (4.77 MB)
+Usuarios del proxy:      2
+```
+
+Devuelve 0 si la operación salió bien y 1 si no. Los errores se muestran por
+salida de error, por ejemplo `Error: el usuario no existe`.
 
 También se puede usar el protocolo a mano con `nc 127.0.0.1 8080`, ver
 `doc/protocolo-management.md`.

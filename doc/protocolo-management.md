@@ -86,10 +86,13 @@ lo permite).
 
 ## 6. Autenticación
 
-El administrador se autentica con las **mismas credenciales que un usuario del
-proxy** (las de `-u` o las agregadas con `ADDUSER`). Decisión de diseño: evita
-agregar otro mecanismo y otro parámetro. Limitación: no hay roles; cualquier
-usuario del proxy puede administrarlo. Ver "Limitaciones" en el informe.
+Los administradores son **distintos de los usuarios del proxy**. Se definen al
+arrancar el servidor con `-a <usuario>:<contraseña>` (hasta 10) y solo ellos
+pueden autenticarse con `AUTH`. Un usuario del proxy (`-u` o `ADDUSER`) no puede
+administrar el servidor.
+
+`ADDUSER`, `DELUSER` y `USERS` operan solo sobre los usuarios del proxy. Los
+administradores no se pueden cambiar en tiempo de ejecución.
 
 Las credenciales viajan **en texto plano**, igual que en SOCKS5 (RFC 1929).
 Por eso el servicio escucha solo en `127.0.0.1` por defecto.
@@ -119,8 +122,10 @@ S: +OK bye
 
 ## 8. Cliente
 
-`bin/client` implementa el protocolo: se conecta, se autentica, manda un
-comando, imprime la respuesta y cierra.
+`bin/client` implementa el protocolo: se conecta, se autentica como
+administrador, manda un comando y muestra el resultado de forma legible (no la
+respuesta cruda del protocolo). Valida el comando y sus argumentos antes de
+conectarse.
 
 ```
 client [-h] [-v] [-L <addr>] [-P <port>] -u <user>:<pass> <comando> [args...]
@@ -131,11 +136,21 @@ client -u admin:secreto adduser pedro 4321
 client -u admin:secreto deluser pedro
 ```
 
-Sale con código 0 si la respuesta fue `+OK` y 1 si no.
+Ejemplo de salida de `stats`:
+
+```
+Conexiones históricas:   12
+Conexiones concurrentes: 3
+Bytes transferidos:      5000567 (4.77 MB)
+Usuarios del proxy:      2
+```
+
+Sale con código 0 si la operación salió bien y 1 si no. Los errores se muestran
+por salida de error (por ejemplo `Error: el usuario no existe`).
 
 ## 9. Posibles extensiones
 
 - Cambiar en caliente otras configuraciones (tamaño de los buffers, timeouts).
-- Roles: separar administradores de usuarios del proxy.
+- Agregar y borrar administradores en tiempo de ejecución.
 - Más métricas: conexiones fallidas por código de error, autenticaciones
   fallidas, máximo de conexiones simultáneas.

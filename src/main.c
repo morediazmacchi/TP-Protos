@@ -21,6 +21,7 @@
 #include "selector.h"
 #include "socks5nio.h"
 #include "mgmt.h"
+#include "metrics.h"
 
 /** lo modifica el handler de señales: tiene que ser volatile sig_atomic_t */
 static volatile sig_atomic_t done = 0;
@@ -28,7 +29,7 @@ static volatile sig_atomic_t done = 0;
 static void
 sigterm_handler(const int signal) {
     (void) signal;
-    done = 1;
+    done = done + 1;
 }
 
 /**
@@ -113,6 +114,16 @@ main(const int argc, char **argv) {
         fprintf(stderr, "warning: no users configured (-u user:pass), "
                         "nobody will be able to authenticate\n");
     }
+    for(int i = 0; i < MAX_USERS && args.admins[i].name != NULL; i++) {
+        if(!mgmt_admin_add(args.admins[i].name, args.admins[i].pass)) {
+            fprintf(stderr, "invalid or repeated admin: %s\n", args.admins[i].name);
+            return 1;
+        }
+    }
+    if(args.admins[0].name == NULL) {
+        fprintf(stderr, "warning: no admins configured (-a user:pass), "
+                        "nobody will be able to use the management service\n");
+    }
 
     // no tenemos nada que leer de stdin
     close(0);
@@ -185,7 +196,8 @@ main(const int argc, char **argv) {
         err_msg = "registering management fd";
         goto finally;
     }
-    while(!done) {
+    bool draining = false;
+    while(done < 2) {
         err_msg = NULL;
         ss = selector_select(selector);
         if(ss != SELECTOR_SUCCESS) {
@@ -193,6 +205,17 @@ main(const int argc, char **argv) {
             goto finally;
         }
         socksv5_timeouts(selector);
+        if(done > 0 && !draining) {
+            draining = true;
+            selector_unregister_fd(selector, server);
+            close(server);
+            server = -1;
+            fprintf(stderr, "shutting down: waiting for %lu active connections "
+                            "(signal again to force)\n", metrics_get_concurrent());
+        }
+        if(draining && metrics_get_concurrent() == 0) {
+            break;
+        }
     }
 
 finally:

@@ -163,6 +163,9 @@ struct socks5 {
 /** obtiene el struct (socks5 *) desde la llave de selección  */
 #define ATTACHMENT(key) ( (struct socks5 *)(key)->data)
 
+static unsigned hello_write(struct selector_key *key);
+static unsigned auth_write(struct selector_key *key);
+static unsigned request_write(struct selector_key *key);
 static void     auth_read_init(const unsigned state, struct selector_key *key);
 static unsigned auth_process(struct selector_key *key);
 static void     request_read_init(const unsigned state, struct selector_key *key);
@@ -231,7 +234,7 @@ hello_read(struct selector_key *key) {
     if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
         return ERROR;
     }
-    return HELLO_WRITE;
+    return hello_write(key);
 }
 
 /** envía la respuesta del `hello' */
@@ -348,7 +351,7 @@ auth_process(struct selector_key *key) {
     if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
         return ERROR;
     }
-    return AUTH_WRITE;
+    return auth_write(key);
 }
 
 /** lee el pedido de autenticación y verifica usuario y contraseña */
@@ -455,7 +458,7 @@ request_reply(struct selector_key *key, struct request_st *d, const uint8_t repl
     if(SELECTOR_SUCCESS != selector_set_interest(key->s, ATTACHMENT(key)->client_fd, OP_WRITE)) {
         return ERROR;
     }
-    return REQUEST_WRITE;
+    return request_write(key);
 }
 
 static unsigned
@@ -697,7 +700,7 @@ request_connect_failed(struct selector_key *key, const int error) {
     if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_WRITE)) {
         return ERROR;
     }
-    return REQUEST_WRITE;
+    return request_write(key);
 }
 
 static unsigned
@@ -753,7 +756,7 @@ request_connecting(struct selector_key *key) {
     if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_WRITE)) {
         return ERROR;
     }
-    return REQUEST_WRITE;
+    return request_write(key);
 }
 
 /** log de accesos: fecha usuario A ip_cli puerto_cli destino puerto status */
@@ -883,6 +886,25 @@ copy_after(struct selector_key *key, struct copy *c) {
     return COPY;
 }
 
+static void
+copy_send(struct copy *c) {
+    size_t size;
+    uint8_t *ptr = buffer_read_ptr(c->wb, &size);
+    const ssize_t n = send(*c->fd, ptr, size, MSG_NOSIGNAL);
+    if(n == -1) {
+        if(errno == EAGAIN || errno == EWOULDBLOCK) {
+            return;                        // el socket no estaba listo; reintentamos
+        }
+        // error real: este lado queda inservible para escribir
+        c->duplex &= ~OP_WRITE;
+        shutdown(*c->fd, SHUT_WR);
+        c->other->duplex &= ~OP_READ;
+        shutdown(*c->other->fd, SHUT_RD);
+    } else {
+        buffer_read_adv(c->wb, n);
+    }
+}
+
 /** un lado tiene datos para leer: los metemos en su buffer */
 static unsigned
 copy_read(struct selector_key *key) {
@@ -900,6 +922,9 @@ copy_read(struct selector_key *key) {
     } else {
         metrics_add_bytes((size_t) n);
         buffer_write_adv(c->rb, n);
+        if(c->other->duplex & OP_WRITE) {
+            copy_send(c->other);
+        }
     }
     return copy_after(key, c);
 }
@@ -908,21 +933,7 @@ copy_read(struct selector_key *key) {
 static unsigned
 copy_write(struct selector_key *key) {
     struct copy *c = copy_ptr(key);
-    size_t size;
-    uint8_t *ptr = buffer_read_ptr(c->wb, &size);
-    const ssize_t n = send(key->fd, ptr, size, MSG_NOSIGNAL);
-    if(n == -1) {
-        if(errno == EAGAIN || errno == EWOULDBLOCK) {
-            return COPY;                   // el socket no estaba listo; reintentamos
-        }
-        // error real: este lado queda inservible para escribir
-        c->duplex &= ~OP_WRITE;
-        shutdown(*c->fd, SHUT_WR);
-        c->other->duplex &= ~OP_READ;
-        shutdown(*c->other->fd, SHUT_RD);
-    } else {
-        buffer_read_adv(c->wb, n);
-    }
+    copy_send(c);
     return copy_after(key, c);
 }
 

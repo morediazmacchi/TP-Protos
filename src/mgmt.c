@@ -9,6 +9,7 @@
 #include <stdarg.h>    // va_list, para reply()
 #include <stdbool.h>
 #include <stdint.h>
+#include <errno.h>
 #include <unistd.h>    // close
 
 #include <sys/socket.h>
@@ -63,6 +64,44 @@ struct mgmt {
 
 #define ATTACHMENT(key) ((struct mgmt *)(key)->data)
 
+#define MGMT_MAX_ADMINS 10
+
+static struct {
+    char name[USERS_MAX_LEN + 1];
+    char pass[USERS_MAX_LEN + 1];
+} admins[MGMT_MAX_ADMINS];
+static size_t admins_count = 0;
+
+bool
+mgmt_admin_add(const char *name, const char *pass) {
+    if(name == NULL || pass == NULL || admins_count == MGMT_MAX_ADMINS) {
+        return false;
+    }
+    const size_t nlen = strlen(name);
+    if(nlen == 0 || nlen > USERS_MAX_LEN || strlen(pass) > USERS_MAX_LEN) {
+        return false;
+    }
+    for(size_t i = 0; i < admins_count; i++) {
+        if(strcmp(admins[i].name, name) == 0) {
+            return false;
+        }
+    }
+    strcpy(admins[admins_count].name, name);
+    strcpy(admins[admins_count].pass, pass);
+    admins_count++;
+    return true;
+}
+
+static bool
+admin_check(const char *name, const char *pass) {
+    for(size_t i = 0; i < admins_count; i++) {
+        if(strcmp(admins[i].name, name) == 0 && strcmp(admins[i].pass, pass) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Respuestas
 ////////////////////////////////////////////////////////////////////////////////
@@ -96,7 +135,7 @@ static void
 cmd_auth(struct mgmt *m, int argc, char *argv[]) {
     if(argc != 3) {
         reply(m, "-ERR usage: AUTH <user> <password>\r\n");
-    } else if(users_check(argv[1], argv[2])) {
+    } else if(admin_check(argv[1], argv[2])) {
         m->authenticated = true;
         reply(m, "+OK authenticated\r\n");
     } else {
@@ -247,6 +286,30 @@ next_line(struct mgmt *m) {
     return false;
 }
 
+static unsigned
+flush(struct selector_key *key) {
+    struct mgmt *m = ATTACHMENT(key);
+    size_t count;
+    uint8_t *ptr = buffer_read_ptr(&m->wb, &count);
+    const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
+    if(n == -1 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        return MGMT_ERROR;
+    }
+    if(n > 0) {
+        buffer_read_adv(&m->wb, n);
+    }
+    if(buffer_can_read(&m->wb)) {
+        if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
+            return MGMT_ERROR;
+        }
+        return MGMT_WRITE;
+    }
+    if(m->closing) {
+        return MGMT_DONE;
+    }
+    return MGMT_READ;
+}
+
 /** ejecuta líneas hasta que una genera respuesta; el resto espera en el buffer */
 static unsigned
 process(struct selector_key *key) {
@@ -262,10 +325,10 @@ process(struct selector_key *key) {
         m->line_too_long = false;
 
         if(buffer_can_read(&m->wb)) {
-            if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
-                return MGMT_ERROR;
+            const unsigned st = flush(key);
+            if(st != MGMT_READ) {
+                return st;
             }
-            return MGMT_WRITE;
         }
     }
     if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_READ)) {
@@ -293,22 +356,10 @@ mgmt_read(struct selector_key *key) {
 
 static unsigned
 mgmt_write(struct selector_key *key) {
-    struct mgmt *m = ATTACHMENT(key);
-    size_t count;
-    uint8_t *ptr = buffer_read_ptr(&m->wb, &count);
-    const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
-    if(n == -1) {
-        return MGMT_ERROR;
+    const unsigned st = flush(key);
+    if(st != MGMT_READ) {
+        return st;
     }
-    buffer_read_adv(&m->wb, n);
-
-    if(buffer_can_read(&m->wb)) {
-        return MGMT_WRITE;            // escritura parcial
-    }
-    if(m->closing) {
-        return MGMT_DONE;             // ya mandamos el "+OK bye"
-    }
-    // terminamos de responder: seguimos con lo que haya llegado mientras tanto
     return process(key);
 }
 

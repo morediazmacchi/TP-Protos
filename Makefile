@@ -1,5 +1,5 @@
 CC      ?= gcc
-CFLAGS  := -std=c11 -pedantic -Wall -Wextra -g -D_POSIX_C_SOURCE=200809L -pthread
+CFLAGS  := -std=c11 -pedantic -Wall -Wextra -O2 -D_POSIX_C_SOURCE=200809L -pthread
 LDFLAGS := -pthread
 
 SRC_DIR := src
@@ -19,7 +19,7 @@ SERVER      := $(BIN_DIR)/socks5d
 CLIENT      := $(BIN_DIR)/client
 
 # Tests unitarios con la librería check
-CHECK_LIBS := $(shell pkg-config --libs check)
+CHECK_LIBS := $(shell pkg-config --libs check 2>/dev/null)
 TESTS      := buffer_test netutils_test parser_test parser_utils_test selector_test stm_test hello_test auth_test users_test request_test
 TEST_BINS  := $(TESTS:%=$(BIN_DIR)/%)
 
