@@ -13,10 +13,13 @@ cliente.
   y configuración.
 - `doc/informe.pdf`: informe del trabajo. Se agrega para la entrega final.
 - `Makefile`: para compilar todo.
+- `tests/stress/`: pruebas de stress (conexiones máximas, throughput y tiempo de
+  establecimiento) que usamos para el informe.
 
 ## Compilación
 
-Hace falta gcc (o cualquier compilador C11) y make.
+Hace falta Linux, gcc (o cualquier compilador C11) y make. En macOS no compila
+directamente porque el código usa `MSG_NOSIGNAL`, que es de Linux.
 
 ```
 make
@@ -133,3 +136,22 @@ salida de error, por ejemplo `Error: el usuario no existe`.
 
 También se puede usar el protocolo a mano con `nc 127.0.0.1 8080`, ver
 `doc/protocolo-management.md`.
+
+## Pruebas de stress
+
+Necesitan Python 3. Después de compilar con `make`, desde la raíz del repo:
+
+```
+./tests/stress/run.sh
+```
+
+Levanta un servidor de eco local (puertos 9000 y 9001) y el proxy en los
+puertos 11080 y 18080, y mide:
+
+- cuántas conexiones simultáneas acepta (abre 600 clientes),
+- la descarga de 2 GB por una sola conexión,
+- el tiempo de establecimiento con 1 y con 500 clientes a la vez,
+- el throughput de eco con 1, 2, 5, 10, 25, 50, 100, 250 y 500 conexiones.
+
+Tarda unos 5 minutos. Los resultados quedan en `tests/stress/resultados/`, una
+línea JSON por corrida.

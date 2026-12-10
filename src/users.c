@@ -32,6 +32,9 @@ valid(const char *s, const bool may_be_empty) {
         return false;
     }
     const size_t len = strlen(s);
+    if(!may_be_empty && strcmp(s, ".") == 0) {
+        return false;
+    }
     return (may_be_empty || len > 0) && len <= USERS_MAX_LEN;
 }
 
